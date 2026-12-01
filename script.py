@@ -35,8 +35,6 @@ INTEGRATION_REPO_NAME = "veracode"
 INTEGRATION_SOURCE_URL = "https://github.com/veracode/github-actions-integration.git"
 API_VER = "2022-11-28"
 
-# Teams injection walks lines (see _edit_uploadandscan_teams); every pattern
-# here is anchored to a single line, so nothing can backtrack across lines.
 _UAS_USES_RE = re.compile(
     r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*[\"']?veracode/(?:veracode-)?uploadandscan-action@",
     re.IGNORECASE,
@@ -45,7 +43,6 @@ _UAS_USES_VALUE_RE = re.compile(r"^veracode/(?:veracode-)?uploadandscan-action@"
 _WITH_KEY_RE = re.compile(r"^[ \t]*(?:-[ \t]+)?(?P<key>with)[ \t]*:[ \t]*(?:#.*)?$")
 _TEAMS_KEY_RE = re.compile(r"^(?P<prefix>[ \t]*teams[ \t]*:)(?P<rest>.*)$")
 _INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
-# Spelled with chr() so no editor/tool can turn the escape into a raw CR.
 _CRLF = chr(13) + chr(10)
 _EOL_CHARS = _CRLF
 
@@ -55,9 +52,6 @@ _VERACODE_SECRET_NAMES: tuple[str, ...] = (
     "VERACODE_AGENT_TOKEN",
 )
 
-# GitHub Actions the integration requires to be allowlisted when an org uses
-# the "selected" actions policy. github.com-owned actions (actions/*) are
-# covered by the github_owned_allowed flag and are not listed here.
 _REQUIRED_ACTION_PATTERNS: tuple[str, ...] = (
     "actions/checkout@*",
     "actions/download-artifact@*",
@@ -75,32 +69,21 @@ _REQUIRED_ACTION_PATTERNS: tuple[str, ...] = (
     "veracode/veracode-sca@*",
 )
 
-# actions/* patterns are satisfied by github_owned_allowed=true, so they do not
-# need to appear in patterns_allowed.
 _GITHUB_OWNED_PREFIX = "actions/"
 
 _print_lock = threading.Lock()
 
 
-# ---------------------------------------------------------------------------
-# Global rate limiter (primary + secondary GitHub limits)
-# ---------------------------------------------------------------------------
-# See README "Rate Limits" for the full budget table and what is / is not
-# modelled proactively.
-
-# Safety margins:
 _SAFE_FRACTION_HOURLY = 0.80          # 4,000/hour of 5,000
 _SAFE_FRACTION_CONTENT_PER_MIN = 0.75 # 60/min of 80
 _SAFE_FRACTION_CONTENT_PER_HOUR = 0.80  # 400/hour of 500
 _SAFE_FRACTION_POINTS_PER_MIN = 0.80  # 720 points/min of 900
 
-# Secondary-limit point costs (README: Rate Limits).
 _POINTS_LIMIT_REST_PER_MIN = 900
 _POINTS_LIMIT_GRAPHQL_PER_MIN = 2000
 _POINT_COST_READ = 1
 _POINT_COST_WRITE = 5
 
-# Backstop against GitHub's 100 concurrent limit. --workers is not hard-capped.
 _MAX_CONCURRENT_REQUESTS = 50
 
 _MAX_BACKOFF_SLEEP_SECONDS = 300    # cap on any single backoff sleep
@@ -109,7 +92,6 @@ _MAX_BRANCH_POLL_INTERVAL = 60      # ceiling for post-import branch poll backof
 
 _RATE_LIMIT_MAX_ATTEMPTS = 6        # rate-limit retries; 5xx/network use max_retries
 
-# Veracode REST is 500/min per IP; we pace off 250 (README: Rate Limits).
 _VERACODE_REST_LIMIT_PER_MIN = 500
 _VERACODE_PACE_BASE_PER_MIN = 250
 _VERACODE_SAFE_FRACTION_PER_MIN = 0.80  # 200/min
@@ -214,8 +196,6 @@ class _RateLimiter:
         self.graphql_points_min_cap = int(
             _POINTS_LIMIT_GRAPHQL_PER_MIN * _SAFE_FRACTION_POINTS_PER_MIN
         )
-        # Guards hourly_cap, which observe_limit re-derives from the token's
-        # real limit once the first response header arrives.
         self._limit_lock = threading.Lock()
 
         self._warn_lock = threading.Lock()
@@ -240,14 +220,11 @@ class _RateLimiter:
         is_content = (not graphql) and method.upper() in _CONTENT_METHODS
         points = _POINT_COST_WRITE if method.upper() in _CONTENT_METHODS else _POINT_COST_READ
         if graphql:
-            # Non-mutating GraphQL queries cost 1 point. This tool issues only
-            # queries over GraphQL; if a mutation is ever added, charge 5.
             points = _POINT_COST_READ
         points_window = self.graphql_points_minute if graphql else self.points_minute
         points_cap = self.graphql_points_min_cap if graphql else self.points_min_cap
         points_label = "GraphQL" if graphql else "REST"
 
-        # Hourly primary budget
         while True:
             if self.hourly.count() < self.hourly_cap:
                 break
@@ -258,7 +235,6 @@ class _RateLimiter:
             time.sleep(min(wait, 30))
 
         if is_content:
-            # Per-minute content creation budget (the binding constraint)
             while True:
                 if self.content_minute.count() < self.content_min_cap:
                     break
@@ -268,7 +244,6 @@ class _RateLimiter:
                            f"({self.content_min_cap}/min). Pacing for {wait:.1f}s.")
                 time.sleep(min(wait, 10))
 
-            # Per-hour content creation budget
             while True:
                 if self.content_hour.count() < self.content_hour_cap:
                     break
@@ -278,8 +253,6 @@ class _RateLimiter:
                            f"({self.content_hour_cap}/hour). Waiting {int(wait)}s.")
                 time.sleep(min(wait, 60))
 
-        # Per-minute secondary points budget (REST and GraphQL are separate
-        # buckets; see _POINTS_LIMIT_* above).
         while True:
             if points_window.count() + points <= points_cap:
                 break
@@ -390,10 +363,6 @@ _rate_limiter = _RateLimiter()
 _veracode_rate_limiter = _VeracodeRateLimiter()
 
 
-# ---------------------------------------------------------------------------
-# Per-org output buffer
-# ---------------------------------------------------------------------------
-
 class OrgBuffer:
     def __init__(self, org: str, org_idx: int, total_orgs: int, flush_on_add: bool = False) -> None:
         self.org = org
@@ -435,10 +404,6 @@ class OrgBuffer:
             progress.clear_slot(slot_id)
 
 
-# ---------------------------------------------------------------------------
-# Live progress display for parallel mode
-# ---------------------------------------------------------------------------
-
 class ProgressDisplay:
     def __init__(self, workers: int) -> None:
         self._active = workers > 1
@@ -455,10 +420,6 @@ class ProgressDisplay:
     def stop(self) -> None:
         pass
 
-
-# ---------------------------------------------------------------------------
-# Typed stats container
-# ---------------------------------------------------------------------------
 
 @dataclass
 class RunStats:
@@ -504,8 +465,6 @@ class RunStats:
     orgs_raised: int = 0      # orgs whose processing raised an unhandled exception
 
 
-# Counters that mean "a step was attempted and failed". Any of them > 0 makes
-# the run exit with EXIT_FAILURES.
 _FAILURE_COUNTERS: tuple[str, ...] = (
     "secrets_fail", "yml_failed", "teams_failed", "teams_create_failed_on_platform",
     "teams_link_failed", "default_branch_failed", "reimports_failed", "orgs_failed", "orgs_raised",
@@ -520,10 +479,6 @@ def run_failure_count(stats: RunStats, import_requested: bool) -> int:
     total = sum(getattr(stats, name) for name in _FAILURE_COUNTERS)
     return total + (stats.repo_fail if import_requested else 0)
 
-
-# ---------------------------------------------------------------------------
-# Shared run context
-# ---------------------------------------------------------------------------
 
 @dataclass
 class RunContext:
@@ -579,10 +534,6 @@ class RunContext:
                 raise ValueError("do_link_teams requires veracode_api_id and veracode_api_key")
 
 
-# ---------------------------------------------------------------------------
-# Utilities
-# ---------------------------------------------------------------------------
-
 def tprint(*args: Any, **kwargs: Any) -> None:
     with _print_lock:
         print(*args, **kwargs)
@@ -601,10 +552,6 @@ def gh_headers(token: str) -> dict[str, str]:
         "User-Agent": "veracode-workflow-rollout-helper",
     }
 
-
-# ---------------------------------------------------------------------------
-# Rate limit (shared across all threads)
-# ---------------------------------------------------------------------------
 
 def check_rate_limit(response: requests.Response) -> None:
     """
@@ -638,9 +585,6 @@ def check_rate_limit(response: requests.Response) -> None:
         reset_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(reset_time))
         tprint(f"  [INFO] Primary rate limit: {remaining} requests remaining (resets at {reset_dt})")
 
-    # Backstop: loop and re-check against x-ratelimit-reset rather than
-    # proceeding after one truncated sleep. Total wait is bounded so a bogus
-    # reset header cannot wedge the process.
     if remaining < 50:
         deadline = time.time() + _MAX_RATE_LIMIT_TOTAL_WAIT
         while True:
@@ -656,10 +600,6 @@ def check_rate_limit(response: requests.Response) -> None:
                    f"until window reset to be safe.")
             time.sleep(min(wait_seconds, _MAX_BACKOFF_SLEEP_SECONDS))
 
-
-# ---------------------------------------------------------------------------
-# Unified retry core
-# ---------------------------------------------------------------------------
 
 def parse_retry_after(headers: Any, default: int = 60) -> int:
     """Parse Retry-After as delay-seconds or HTTP-date. Falls back to `default`."""
@@ -734,8 +674,6 @@ def _rate_limit_wait(r: requests.Response, rl_attempt: int) -> float:
             except ValueError:
                 base = 0.0
         if reset_passed:
-            # check_rate_limit() has already slept past the reset: retry
-            # right away instead of adding the 60s floor on top.
             return random.uniform(0, 1.0)
 
     if base <= 0:
@@ -872,7 +810,6 @@ def request(
         if not graphql:
             check_rate_limit(r)
         return r
-    # GraphQL POSTs here are read queries; any other POST creates something.
     return _retry_request(make, "GITHUB", max_retries,
                           idempotent=graphql or method.upper() != "POST")
 
@@ -895,8 +832,6 @@ def _veracode_auth(api_id: str, api_key: str) -> Any:
     return auth
 
 
-# Veracode API ID prefixes ("vera01ei-...") carry the region in their 7th
-# character, the same rule veracode-api-signing uses to sign for that region.
 _VERACODE_REGION_BASES = {
     "g": "https://api.veracode.com",
     "e": "https://api.veracode.eu",
@@ -940,10 +875,6 @@ def veracode_request(
     return _retry_request(make, "VERACODE", max_retries, idempotent=method.upper() != "POST")
 
 
-# ---------------------------------------------------------------------------
-# Pagination
-# ---------------------------------------------------------------------------
-
 def parse_link_next(link_header: str) -> str | None:
     for part in (p.strip() for p in link_header.split(",")):
         if 'rel="next"' in part:
@@ -968,11 +899,6 @@ def paginate_list(url: str, token: str, params: dict[str, Any] | None = None) ->
         params = None
 
 
-# ---------------------------------------------------------------------------
-# I/O helpers
-# ---------------------------------------------------------------------------
-
-# Cells starting with these are run as formulas by Excel/LibreOffice/Sheets.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", chr(9), chr(13))
 
 
@@ -1015,13 +941,6 @@ def finalize_report(report_path: Path) -> None:
     tmp.replace(report_path)
 
 
-# ---------------------------------------------------------------------------
-# Checkpoint (--continue)
-# ---------------------------------------------------------------------------
-# checkpoint.json records the mode and action flags of the run that wrote it,
-# the orgs that completed cleanly and the orgs that had a failed step. A
-# resumed run only uses a checkpoint written with the same mode and actions
-# (so a dry run never marks orgs as done for --apply) and retries failed orgs.
 CHECKPOINT_VERSION = 2
 _FAILED_ACTION_PREFIXES = ("error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml")
 _STATUS_KEYS = frozenset({"action", "status", "teams_action", "veracode_yml_action", "reimport_action",
@@ -1114,11 +1033,6 @@ def write_orgs_txt(path: Path, orgs: list[str]) -> None:
         f.writelines(org + "\n" for org in orgs)
 
 
-# ---------------------------------------------------------------------------
-# Git helpers
-# ---------------------------------------------------------------------------
-
-# Ceiling for a git clone or push; without it a stall blocks a worker forever.
 _GIT_SUBPROCESS_TIMEOUT = 900
 
 
@@ -1238,10 +1152,6 @@ def git_mirror_import(
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# Veracode API helpers
-# ---------------------------------------------------------------------------
-
 class VeracodeLookupError(RuntimeError):
     """A Veracode list call failed, so whether the object exists is unknown.
 
@@ -1319,7 +1229,6 @@ def create_veracode_workspace(
         try:
             r = veracode_request("POST", "/srcclr/v3/workspaces", api_id, api_key, json={"name": org_name})
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-            # Not retried (POST may have been applied): resolve by name below.
             log(f"  [INFO] Workspace create for '{org_name}' did not answer ({type(exc).__name__}) - "
                 f"checking whether it was created")
         else:
@@ -1380,7 +1289,6 @@ def create_veracode_agent_token(
                 )
                 if regen.status_code == 200:
                     return _agent_access_token(regen, "token:regenerate", log)
-                # Never log the body: it may carry a token.
                 log(f"  [ERROR] token:regenerate failed: HTTP {regen.status_code}")
                 return None
 
@@ -1416,10 +1324,6 @@ def _agent_access_token(r: requests.Response, what: str, log: Callable[[str], No
     log(f"  [ERROR] {what}: no access_token in response (keys: {sorted(body)})")
     return None
 
-
-# ---------------------------------------------------------------------------
-# Veracode Identity API - Team management
-# ---------------------------------------------------------------------------
 
 _veracode_teams_cache: dict[str, dict[str, str]] = {}  # api_id -> {team_name: team_id}
 _veracode_teams_lock = threading.Lock()
@@ -1477,7 +1381,6 @@ def create_veracode_team(
                 json={"team_name": team_name},
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-            # Not retried (POST may have been applied): resolve by name below.
             log(f"  [INFO] Team create for '{team_name}' did not answer ({type(exc).__name__}) - "
                 f"checking whether it was created")
             r = None
@@ -1517,7 +1420,6 @@ def ensure_veracode_team(
     try:
         existing_id = _find_veracode_team_by_name(team_name, api_id, api_key, log)
     except VeracodeLookupError:
-        # Existence unknown: never create (could duplicate the team).
         return None, "error"
     if existing_id:
         return existing_id, "already_exists"
@@ -1527,10 +1429,6 @@ def ensure_veracode_team(
         return new_id, "created"
     return None, "error"
 
-
-# ---------------------------------------------------------------------------
-# Veracode SCA API - Team <-> Workspace association
-# ---------------------------------------------------------------------------
 
 def add_team_to_workspace(
     workspace_id: str,
@@ -1676,10 +1574,6 @@ def ensure_team_linked_to_workspace(
     return add_team_to_workspace(workspace_id, team_id, api_id, api_key, log)
 
 
-# ---------------------------------------------------------------------------
-# GitHub secrets helpers
-# ---------------------------------------------------------------------------
-
 def get_org_public_key(
     api_base: str,
     org: str,
@@ -1744,7 +1638,6 @@ def check_veracode_secrets_status(api_base: str, org: str, github_token: str) ->
         while next_url:
             r = request("GET", next_url, github_token, params=params)
             if r.status_code in (403, 404):
-                # 404 here means the token cannot see org secrets (admin:org missing).
                 return {s: "no_permission" for s in _VERACODE_SECRET_NAMES}
             if r.status_code != 200:
                 return {s: "error" for s in _VERACODE_SECRET_NAMES}
@@ -1819,7 +1712,6 @@ def set_veracode_secrets(
                 **visibility_fields,
             }
             r = request("PUT", f"{api_base}/orgs/{org}/actions/secrets/{secret_name}", github_token, json=payload)
-            # 201/204 is GitHub's confirmation; no extra verification GET needed.
             ok = r.status_code in (201, 204)
             if not ok:
                 log(f"    [ERROR] Secret {secret_name} PUT failed: {r.status_code}")
@@ -1831,10 +1723,6 @@ def set_veracode_secrets(
     all_ok = all(v == "set" for v in results.values())
     return all_ok, results
 
-
-# ---------------------------------------------------------------------------
-# Default branch helpers
-# ---------------------------------------------------------------------------
 
 def get_repo_default_branch(api_base: str, org: str, repo: str, token: str) -> str | None:
     """Return the current default branch name, or None on error."""
@@ -1922,10 +1810,6 @@ def check_and_fix_default_branch(
     return set_default_branch(api_base, org, repo, token, "main", log, current_branch=current)
 
 
-# ---------------------------------------------------------------------------
-# Repo health check for --fix-repos
-# ---------------------------------------------------------------------------
-
 @dataclass
 class RepoHealthResult:
     org: str
@@ -1968,9 +1852,7 @@ def check_repo_health(
         log(f"  [{org}] Repo '{repo}' exists but is empty - skipping health checks")
         return result
 
-    # --- Default branch -------------------------------------------------------
     db_ok, db_action = check_and_fix_default_branch(api_base, org, repo, token, dry_run, log)
-    # Only re-read when the outcome leaves the branch genuinely unknown.
     if db_action in ("already_main", "set_to_main"):
         result.default_branch = "main"
     elif db_action == "read_failed":
@@ -1982,7 +1864,6 @@ def check_repo_health(
     if not db_ok:
         result.needs_remediation = True
 
-    # --- Re-import trigger: main missing OR workflow files missing -----------
     needs_reimport = db_action == "branch_not_found"
 
     if not needs_reimport:
@@ -1991,8 +1872,6 @@ def check_repo_health(
         sandbox_r = request("GET", sandbox_url, token, params={"ref": "main"})
         policy_r = request("GET", policy_url, token, params={"ref": "main"})
         statuses = (sandbox_r.status_code, policy_r.status_code)
-        # Only a definite 404 for both means "missing". 5xx/403/etc. leave the
-        # state unknown, and re-importing on a guess risks clobbering the repo.
         if statuses == (404, 404):
             log(f"  [{org}] Workflow files missing on 'main' - triggering re-import from upstream")
             needs_reimport = True
@@ -2011,8 +1890,6 @@ def check_repo_health(
             result.reimport_action = "git_not_available"
             log(f"  [{org}] Git CLI not available - cannot re-import")
         else:
-            # The repo is non-empty here: never --mirror (it would delete the
-            # customer's other branches and tags). Push main only, no force.
             ok, msg = git_mirror_import(
                 INTEGRATION_SOURCE_URL, org, repo, token, web_base, cached_clone_dir,
                 mirror=False,
@@ -2038,7 +1915,6 @@ def check_repo_health(
             result.reimport_action = "reimported"
             log(f"  [{org}] Re-import complete; default branch action: {db_action}")
 
-    # --- veracode.yml presence ------------------------------------------------
     yml_url = f"{api_base}/repos/{org}/{repo}/contents/veracode.yml"
     r = request("GET", yml_url, token, params={"ref": "main"})
     result.veracode_yml_present = r.status_code == 200
@@ -2067,7 +1943,6 @@ def check_repo_health(
     else:
         result.veracode_yml_action = "present_no_update" if result.veracode_yml_present else "missing_no_template"
 
-    # --- Teams injection -------------------------------------------------------
     if teams_value:
         if not dry_run:
             teams_ok, teams_msg = inject_teams_into_workflows(
@@ -2086,10 +1961,6 @@ def check_repo_health(
 
     return result
 
-
-# ---------------------------------------------------------------------------
-# Workflow file injection
-# ---------------------------------------------------------------------------
 
 def _is_blank_or_comment(line: str) -> bool:
     s = line.strip()
@@ -2216,7 +2087,6 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
         comment = ""
         current: str | None
         if val_end > teams_idx + 1:
-            # Block value (sequence or block scalar) on the following lines.
             snippet = "teams:" + tm.group("rest") + "\n" + "".join(
                 ln.rstrip(_EOL_CHARS) + "\n" for ln in lines[teams_idx + 1:val_end])
             try:
@@ -2293,7 +2163,6 @@ def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value:
                     if s.get("id") == "veracode_iac_scan" and isinstance(s.get("env"), dict):
                         s["env"].pop("VERACODE_TEAMS", None)
             return a == b
-        # conversion: only the job holding the scanner step may change
         if not isinstance(d_old.get("jobs"), dict):
             return False
         return ({k: v for k, v in d_old.items() if k != "jobs"} == {k: v for k, v in d_new.items() if k != "jobs"}
@@ -2310,16 +2179,6 @@ def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value:
                for _, s in _iter_steps(d_new))
 
 
-# ---------------------------------------------------------------------------
-# IaC/Secrets workflow: Veracode CLI with RBAC (--app-name/--create-app/--teams)
-# ---------------------------------------------------------------------------
-# The upstream workflow runs veracode/container_iac_secrets_scanning, which has
-# no way to link results to an application profile. RBAC for container and IaC
-# scans needs `veracode scan --app-name ... --create-app --teams ...` (CLI
-# 2.55.0+), so the action step is replaced with the CLI step block below. The
-# block is identical to the one in the reference
-# .github/workflows/veracode-iac-secrets-scan.yml shipped with this script.
-
 IAC_WORKFLOW_PATH = ".github/workflows/veracode-iac-secrets-scan.yml"
 _IAC_RBAC_MARKER = "# veracode-iac-rbac"
 _IAC_BLOCK_INDENT = 6
@@ -2332,18 +2191,13 @@ _YAML_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)-(?:[ \t]|$)")
 _IAC_TEAMS_LINE_RE = re.compile(r"^(?P<prefix>[ \t]+VERACODE_TEAMS:[ \t]*)(?P<value>[^\n\x0d]*?)[ \t]*(?=\x0d?$)", re.MULTILINE)
 
 _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bulk-Enterprise-Integration script.py)
-      # Runs the Veracode CLI directly instead of veracode/container_iac_secrets_scanning so
-      # IaC/secrets results are linked to the application profile and its teams (RBAC).
-      # Requires Veracode CLI 2.55.0 or later; the latest CLI is installed on every run.
       - name: Run Veracode IaC/Secrets Scanning (team RBAC)
         id: veracode_iac_scan
         shell: bash
         env:
           VERACODE_API_KEY_ID: ${{ secrets.VERACODE_API_ID }}
           VERACODE_API_KEY_SECRET: ${{ secrets.VERACODE_API_KEY }}
-          # Application profile used by the static and SCA scans (default: <org>/<repo>).
           VERACODE_APP_NAME: ${{ github.event.client_payload.user_config.profile_name || github.event.client_payload.repository.full_name }}
-          # Comma-separated Veracode team names. Empty: the profile is assigned to all teams of the API user.
           VERACODE_TEAMS: ""
           VERACODE_POLICY: ${{ github.event.client_payload.policy_name }}
           FAIL_BUILD: ${{ github.event.client_payload.user_config.break_build_policy_findings }}
@@ -2351,7 +2205,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           DEBUG: ${{ github.event.client_payload.user_config.debug }}
           MIN_CLI_VERSION: "2.55.0"
         run: |
-          # GitHub runs bash with -e; exit codes are handled explicitly below.
           set +e
           set -uo pipefail
 
@@ -2366,7 +2219,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           POLICY_FAILED=false
           scan_error() { echo "::error::$(esc "$1")"; SCAN_ERROR=true; }
 
-          # Same encoding as the action (JavaScript encodeURIComponent).
           urlencode() {
             local LC_ALL=C
             local s="$1" out="" c i
@@ -2380,7 +2232,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             printf '%s' "$out"
           }
 
-          # Returns 0 when version $1 >= version $2 (major.minor.patch).
           version_ge() {
             local a b i x y
             IFS=. read -r -a a <<< "$1"
@@ -2406,7 +2257,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           rm -rf "$RESULTS_DIR" "$POLICY_DIR" "$CACHE_DIR"
           mkdir -p "$RESULTS_DIR" "$POLICY_DIR" "$CACHE_DIR"
 
-          # --- Install the Veracode CLI (same source as the action) -------------------
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
             powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"
             CLI="$(native_path "${APPDATA:-}")/veracode/veracode.exe"
@@ -2430,7 +2280,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             exit 1
           fi
 
-          # --- RBAC: link the scan to the application profile and its teams ----------
           APP_NAME="$(trim "${VERACODE_APP_NAME:-}")"
           TEAMS="$(printf '%s' "${VERACODE_TEAMS:-}" | tr -d '\r\n' | sed -e 's/[[:space:]]*,[[:space:]]*/,/g' -e 's/,,*/,/g' -e 's/^[[:space:]]*,*//' -e 's/,*[[:space:]]*$//')"
           rbac_args=()
@@ -2445,7 +2294,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             echo "::warning::No application profile name available; results will only be visible to Security Leads."
           fi
 
-          # --- Policy (same handling as the action) -----------------------------------
           POLICY="$(trim "${VERACODE_POLICY:-}")"
           policy_args=()
           POLICY_FILE=""
@@ -2468,8 +2316,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             fi
           fi
 
-          # Exit code 3 = scan completed but did not pass policy. Anything else non-zero is an error.
-          # --create-app creates the profile on the first scan and links to it when it already exists.
           run_scan() {
             local label="$1"; shift
             echo "Running: veracode $* ${rbac_args[*]-}"
@@ -2491,7 +2337,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             fi
           }
 
-          # --- Scans --------------------------------------------------------------------
           run_scan "json" scan --source ./ --type directory --format json --output "$RESULTS_DIR/results.json" --temp "$CACHE_DIR" ${policy_args[@]+"${policy_args[@]}"}
           run_scan "table" scan --source ./ --type directory --format table --output "$RESULTS_DIR/results.txt" --temp "$CACHE_DIR" ${policy_args[@]+"${policy_args[@]}"}
 
@@ -2499,7 +2344,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             run_cli sbom --source ./ --type directory --format "${sbom%%:*}" --output "$RESULTS_DIR/${sbom#*:}"
           done
 
-          # --- Results ------------------------------------------------------------------
           if [ -f "$RESULTS_DIR/results.txt" ]; then
             echo "Veracode Container/IaC/Secrets Scan Summary"
             cat "$RESULTS_DIR/results.txt"
@@ -2532,7 +2376,6 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           fi
           exit "$EXIT_CODE"
 
-      # Upload problems never fail the job (same as the action, which ignored upload errors).
       - name: Store Veracode IaC/Secrets Scanning results
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -2642,7 +2485,6 @@ def _replace_iac_action_step(content: str, teams_value: str) -> tuple[str, bool]
     before = "".join(lines[:start])
     eol = _CRLF if _CRLF in content else "\n"
     block = _render_iac_block(teams_value, item_indent, eol)
-    # Keep a blank line between the block and whatever followed the old step.
     sep = eol if rest and rest.split("\n", 1)[0].strip() else ""
     return before + block + sep + rest, True
 
@@ -2773,7 +2615,6 @@ def inject_teams_into_workflows(
         r = request("PUT", url, token, json=payload)
 
         if r.status_code == 409:
-            # Stale sha race: re-fetch and retry once with fresh sha.
             log(f"  [{org}] PUT {workflow_path} returned 409 (stale sha) - refetching and retrying")
             r_refetch = request("GET", url, token, params={"ref": "main"})
             if r_refetch.status_code == 200:
@@ -2813,10 +2654,6 @@ def inject_teams_into_workflows(
         return False, "no_workflow_files_found"
     return True, "teams_already_current"
 
-
-# ---------------------------------------------------------------------------
-# veracode.yml helpers
-# ---------------------------------------------------------------------------
 
 def _put_veracode_yml_with_backup(
     api_base: str,
@@ -2914,7 +2751,6 @@ def resolve_upstream_ref(ref: str | None) -> str | None:
 
 def fetch_upstream_veracode_yml(ref: str = "main") -> str | None:
     url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO_SLUG}/{quote(ref, safe='/')}/veracode.yml"
-    # Different host, own budget: not routed through the GitHub limiter.
     for attempt in range(3):
         try:
             r = _session().get(url, timeout=30)
@@ -2972,15 +2808,6 @@ def update_veracode_yml_in_repo(
     return _put_veracode_yml_with_backup(api_base, org, repo, token, yml_content)
 
 
-# ---------------------------------------------------------------------------
-# Org discovery
-# ---------------------------------------------------------------------------
-
-# GitHub kills any GraphQL request that takes >10s server-side and returns
-# 502/504 "We couldn't respond to your request in time" (and bills extra
-# points for it). A timed-out page is retried from the SAME cursor with a
-# halved page size, so progress is never lost and a large enterprise degrades
-# to smaller pages instead of failing discovery.
 _ORG_PAGE_SIZE_DEFAULT = 100          # GraphQL max for first/last
 _ORG_PAGE_SIZE_MIN = 5
 _ORG_PAGE_MAX_ATTEMPTS = 8            # consecutive failures on one page before giving up
@@ -3124,9 +2951,6 @@ def list_orgs_graphql(
         if cursor:
             variables["cursor"] = cursor
         try:
-            # max_retries=1: 5xx is handled here so a timed-out page is not
-            # re-sent at the same size (each timeout costs extra points).
-            # 403/429 rate limits are still retried inside request().
             r = request("POST", graphql_url, token, max_retries=1, graphql=True,
                         json={"query": query, "variables": variables})
         except requests.exceptions.Timeout:
@@ -3161,8 +2985,6 @@ def list_orgs_graphql(
         conn = (ent or {}).get("organizations")
         remaining = r.headers.get("X-RateLimit-Remaining") or r.headers.get("x-ratelimit-remaining")
         if _graphql_rate_limited(errors) or (conn is None and str(remaining).strip() == "0"):
-            # GraphQL reports an exhausted budget as HTTP 200 + errors[RATE_LIMITED];
-            # wait for the window to reset and re-request the same cursor.
             rate_limit_waits += 1
             if rate_limit_waits > _RATE_LIMIT_MAX_ATTEMPTS:
                 raise OrgDiscoveryError(
@@ -3179,7 +3001,6 @@ def list_orgs_graphql(
                 fail_or_backoff("GraphQL timeout error", shrink=True)
                 continue
             if ent is None:
-                # NOT_FOUND / FORBIDDEN on the enterprise itself: slug or scope.
                 if errors:
                     tprint(f"  [GRAPHQL] {'; '.join(str(e.get('message', e))[:160] for e in errors[:3])}")
                 if all_orgs:
@@ -3189,9 +3010,6 @@ def list_orgs_graphql(
                 return None
             raise OrgDiscoveryError(f"Unexpected GraphQL response: {str(payload)[:300]}")
 
-        # Partial data: GitHub nulls individual nodes it will not show this
-        # token (e.g. SAML SSO not authorized for that org) and lists them in
-        # `errors`. Keep the visible orgs instead of discarding the whole run.
         for node in conn.get("nodes") or []:
             login = (node or {}).get("login")
             if not login:
@@ -3294,10 +3112,6 @@ def list_orgs(api_base: str, token: str, enterprise: str | None, orgs_file: str 
     raise RuntimeError("Unable to determine org list. See errors above.")
 
 
-# ---------------------------------------------------------------------------
-# Repo helpers
-# ---------------------------------------------------------------------------
-
 def repo_exists(api_base: str, org: str, repo: str, token: str) -> bool:
     r = request("GET", f"{api_base}/repos/{org}/{repo}", token)
     if r.status_code == 200:
@@ -3329,7 +3143,6 @@ def create_repo(api_base: str, org: str, repo: str, token: str) -> None:
     try:
         r = request("POST", f"{api_base}/orgs/{org}/repos", token, json=payload)
     except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-        # POSTs are not retried once possibly sent: check whether it landed.
         if repo_exists(api_base, org, repo, token):
             return
         raise
@@ -3392,7 +3205,6 @@ def ensure_veracode_repo_imported(
     is_empty = exists and repo_is_empty(api_base, org, INTEGRATION_REPO_NAME, token)
 
     def _run_post_import_steps() -> None:
-        # Ensure default branch is 'main' before any content operations
         db_ok, db_action = set_default_branch(api_base, org, INTEGRATION_REPO_NAME, token, "main", log)
         details["default_branch_action"] = db_action
         if not db_ok and db_action != "already_main":
@@ -3459,10 +3271,6 @@ def ensure_veracode_repo_imported(
     return False, details
 
 
-# ---------------------------------------------------------------------------
-# App installation helpers
-# ---------------------------------------------------------------------------
-
 def paginate_wrapped(url: str, token: str, key: str, params: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
     """Like paginate_list, for endpoints that wrap the page in an object
     (`{"total_count": N, "<key>": [...]}`), following Link rel="next"."""
@@ -3521,10 +3329,6 @@ def check_app_installed(api_base: str, web_base: str, org: str, token: str) -> t
     org_id = get_org_id(api_base, org, token)
     return False, {"status": "missing", "install_url": manual_install_url(web_base, org, org_id)}
 
-
-# ---------------------------------------------------------------------------
-# Actions allowlist prerequisite check
-# ---------------------------------------------------------------------------
 
 def _action_allowed(required: str, patterns: list[str]) -> bool:
     """GitHub-style allowlist match for a required `owner/repo@*` action.
@@ -3630,10 +3434,6 @@ def check_actions_allowlist(api_base: str, org: str, token: str) -> dict[str, An
     except Exception as exc:
         return {"status": "error", "missing": [], "detail": str(exc)[:120]}
 
-
-# ---------------------------------------------------------------------------
-# Credential validation
-# ---------------------------------------------------------------------------
 
 _SCOPE_IMPLIED_BY: dict[str, tuple[str, ...]] = {
     "read:org": ("admin:org", "write:org"),
@@ -3753,8 +3553,6 @@ def validate_credentials(
             )
 
     if veracode_sa_api_id and veracode_sa_api_key:
-        # 401 = wrong id/key (fatal). A 403 only means this account's roles do
-        # not cover the probe, which says nothing about scan permissions.
         _probe_veracode("Veracode service account credentials (VERACODE_SA_API_*)",
                         "/api/authn/v2/users/self", veracode_sa_api_id, veracode_sa_api_key, errors,
                         forbidden_is_error=False)
@@ -3765,10 +3563,6 @@ def validate_credentials(
     print("[VALIDATION] All credentials validated successfully\n")
     return True, []
 
-
-# ---------------------------------------------------------------------------
-# Teams map loading
-# ---------------------------------------------------------------------------
 
 def load_teams_map(teams_file: str) -> dict[str, str]:
     teams_map: dict[str, str] = {}
@@ -3782,10 +3576,6 @@ def load_teams_map(teams_file: str) -> dict[str, str]:
     print(f"[teams-map] Loaded {len(teams_map)} org->teams mappings from {teams_file}")
     return teams_map
 
-
-# ---------------------------------------------------------------------------
-# Per-org processing
-# ---------------------------------------------------------------------------
 
 def process_org(
     org: str,
@@ -3820,12 +3610,9 @@ def process_org(
     else:
         teams_value = None
 
-    # IDs captured during this run so the team<->workspace link step can reuse
-    # them instead of re-resolving by name.
     captured_team_id: str | None = None
     captured_workspace_id: str | None = None
 
-    # --- Fix existing repos (compensatory pass) -------------------------------
     if ctx.do_fix_repos:
         try:
             fix_teams_value: str | None = None
@@ -3904,7 +3691,6 @@ def process_org(
                 ctx.stats.fix_repos_checked += 1
             buf.add(f"  Fix-repos error: {str(exc)[:80]}")
 
-    # --- Repo import ----------------------------------------------------------
     repo_confirmed_present = False
     if not ctx.do_fix_repos:
         try:
@@ -3935,7 +3721,6 @@ def process_org(
                 ctx.stats.repo_fail += 1
             buf.add(f"  Repo error: {str(exc)[:80]}")
 
-    # --- Veracode platform team creation (Identity API) -----------------------
     if ctx.do_create_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
         try:
             team_id, team_action = ensure_veracode_team(
@@ -3964,7 +3749,6 @@ def process_org(
                 ctx.stats.teams_create_failed_on_platform += 1
             buf.add(f"  Platform team creation error: {str(exc)[:80]}")
 
-    # --- Teams injection (independent, idempotent) ----------------------------
     if ctx.do_set_teams and teams_value and not ctx.do_fix_repos:
         try:
             if repo_confirmed_present or (
@@ -3999,7 +3783,6 @@ def process_org(
                 ctx.stats.teams_failed += 1
             buf.add(f"  Teams injection error: {str(exc)[:80]}")
 
-    # --- App install check ----------------------------------------------------
     try:
         app_ok, app_details = check_app_installed(ctx.api_base, ctx.web_base, org, ctx.token)
         entry["workflow_app"] = {"installed": app_ok, **app_details}
@@ -4020,7 +3803,6 @@ def process_org(
             ctx.stats.app_missing += 1
         buf.add(f"  App check error: {str(exc)[:80]}")
 
-    # --- Actions allowlist prerequisite check (warn-only) ---------------------
     try:
         allow = check_actions_allowlist(ctx.api_base, org, ctx.token)
         entry["actions_allowlist"] = allow
@@ -4047,7 +3829,6 @@ def process_org(
         entry["actions_allowlist"] = {"status": "error", "missing": [], "detail": str(exc)[:120]}
         buf.add(f"  Actions allowlist check error: {str(exc)[:80]}")
 
-    # --- veracode.yml update --------------------------------------------------
     if ctx.do_update_yml and ctx.yml_content and not ctx.do_fix_repos:
         try:
             yml_ok, yml_action = update_veracode_yml_in_repo(
@@ -4071,7 +3852,6 @@ def process_org(
                 ctx.stats.yml_failed += 1
             buf.add(f"  veracode.yml update error: {str(exc)[:80]}")
 
-    # --- Secrets --------------------------------------------------------------
     if ctx.dry_run or ctx.do_set_secrets:
         try:
             if ctx.dry_run:
@@ -4109,9 +3889,6 @@ def process_org(
                     with ctx.stats_lock:
                         ctx.stats.secrets_fail += 1
                 else:
-                    # Fetch the org public key BEFORE rotating the agent token:
-                    # token:regenerate invalidates the live token, so it must only
-                    # run when the new one can actually be written as a secret.
                     key_info = get_org_public_key(ctx.api_base, org, ctx.token, buf.add)
                     agent_token = None if not key_info else create_veracode_agent_token(
                         workspace_id, org, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
@@ -4145,7 +3922,6 @@ def process_org(
                     ctx.stats.secrets_checked += 1
             buf.add(f"  Secrets error: {str(exc)[:80]}")
 
-    # --- Link team to SCA workspace (independent, idempotent) -----------------
     if ctx.do_link_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
         try:
             _link_ok, link_action = ensure_team_linked_to_workspace(
@@ -4154,8 +3930,6 @@ def process_org(
                 api_id=ctx.veracode_api_id,
                 api_key=ctx.veracode_api_key,
                 workspace_id=captured_workspace_id,
-                # captured_team_id is an Identity API id; the SCA API needs its own,
-                # resolved by name. Wait for it when the team was handled this run.
                 log=buf.add,
                 wait_for_team=captured_team_id is not None,
             )
@@ -4181,7 +3955,6 @@ def process_org(
                 ctx.stats.teams_link_failed += 1
             buf.add(f"  Team->workspace link error: {str(exc)[:80]}")
 
-    # --- Write report + checkpoint --------------------------------------------
     with ctx.report_lock:
         append_report_entry(ctx.report_path, entry)
 
@@ -4194,7 +3967,6 @@ def process_org(
             ctx.stats.orgs_failed += 1
     record_org_result(ctx, org, org_failed, log=buf.add)
 
-    # --- Console summary line -------------------------------------------------
     if ctx.do_fix_repos:
         fix_info = entry.get("fix_repos", {})
         db_action = fix_info.get("default_branch_action", "?")
@@ -4266,10 +4038,6 @@ def process_org(
 
     buf.add(f"  Repo: {repo_status}{teams_detail}{platform_team_detail}{link_detail}  App: {app_status}{yml_status}{secrets_status}")
 
-
-# ---------------------------------------------------------------------------
-# main()
-# ---------------------------------------------------------------------------
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Veracode GitHub Workflow Integration rollout helper")
@@ -4701,7 +4469,6 @@ def main() -> None:
         secret_visibility=args.secret_visibility,
         stats=RunStats(total_orgs=total_orgs),
     )
-    # Seed from the checkpoint so a resumed run keeps the earlier runs' progress.
     ctx.checkpoint_meta = checkpoint_meta
     if resumed is not None:
         ctx.completed_orgs, ctx.failed_orgs = list(resumed[0]), list(resumed[1])
@@ -4791,7 +4558,6 @@ def main() -> None:
     finally:
         if _cached_clone_dir and os.path.exists(_cached_clone_dir):
             shutil.rmtree(_cached_clone_dir, ignore_errors=True)
-        # Always turn the JSONL report into a JSON array, even on interrupt/crash.
         finalize_report(report_path)
 
     write_csv(outdir / "missing_veracode_repo.csv", ["organization", "repo_name", "note"], ctx.missing_repo_rows)
