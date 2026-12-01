@@ -3671,11 +3671,19 @@ def _probe_veracode(
     params: dict[str, Any] | None = None,
     forbidden_msg: str | None = None,
     forbidden_is_error: bool = True,
+    username_field: str | None = None,
 ) -> None:
     try:
         r = veracode_request("GET", endpoint, api_id, api_key, params=params)
         if r.status_code == 200:
-            print(f"  [OK] {label} valid")
+            if username_field:
+                try:
+                    username = r.json().get(username_field, "unknown")
+                except ValueError:
+                    username = "unknown"
+                print(f"  [OK] {label} valid (user: {username})")
+            else:
+                print(f"  [OK] {label} valid")
         elif r.status_code == 401:
             errors.append(f"{label} are invalid")
             print(f"  [FAIL] {label}: authentication failed")
@@ -3705,11 +3713,13 @@ def validate_credentials(
 ) -> tuple[bool, list[str]]:
     """Fail fast on bad credentials before touching any org.
 
-    - VERACODE_API_*: SCA workspaces probe (check_veracode); with
+    - VERACODE_API_*: SCA workspaces probe (check_veracode), plus a
+      non-fatal users/self call to report the account's username; with
       check_teams_api (--create-teams) also the Identity API teams list,
       which needs the Administrator role.
     - VERACODE_SA_API_* (when given, i.e. --set-secrets): Identity API
-      users/self, so invalid credentials are not written into every org.
+      users/self (reports username too), so invalid credentials are not
+      written into every org.
     - Classic PAT scopes (X-OAuth-Scopes) vs required_scopes: warning only.
     """
     errors: list[str] = []
@@ -3744,6 +3754,11 @@ def validate_credentials(
     if check_veracode and veracode_api_id and veracode_api_key:
         _probe_veracode("Veracode credentials", "/srcclr/v3/workspaces",
                         veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0})
+        # /users/self is readable by any authenticated identity (no Administrator
+        # role needed), so this is purely for display and never fails the run.
+        _probe_veracode("Veracode credentials (identity)", "/api/authn/v2/users/self",
+                        veracode_api_id, veracode_api_key, errors,
+                        forbidden_is_error=False, username_field="user_name")
         if check_teams_api:
             _probe_veracode(
                 "Veracode credentials (Identity API teams)", "/api/authn/v2/teams",
@@ -3757,7 +3772,7 @@ def validate_credentials(
         # not cover the probe, which says nothing about scan permissions.
         _probe_veracode("Veracode service account credentials (VERACODE_SA_API_*)",
                         "/api/authn/v2/users/self", veracode_sa_api_id, veracode_sa_api_key, errors,
-                        forbidden_is_error=False)
+                        forbidden_is_error=False, username_field="user_name")
 
     if errors:
         print(f"\n[VALIDATION] Failed with {len(errors)} error(s)")
