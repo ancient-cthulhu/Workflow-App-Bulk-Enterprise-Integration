@@ -450,4 +450,5 @@ python script.py --apply --enterprise your-enterprise-slug \
 - Agent tokens are unique per org and regenerated on each `--set-secrets` run.
 - Linking a team to a workspace grants that team read access to the workspace's SCA results. No credentials are written.
 - All credentials come from environment variables.
+
 For issues, include `out/audit_report_<timestamp>.json`, the platform (GitHub.com, GHEC or GHES) and the command used.
