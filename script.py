@@ -602,7 +602,7 @@ class GitHubAppAuth:
             try:
                 import jwt as pyjwt
             except ImportError:
-                raise AppAuthError("GitHub App auth needs PyJWT with crypto: pip install 'PyJWT[crypto]'") from None
+                raise AppAuthError("GitHub App auth needs PyJWT with crypto: pip install 'PyJWT[crypto]>=2.15.1'") from None
             now = int(time.time())
             payload = {"iat": now - 60, "exp": now + self.JWT_TTL, "iss": self.app_id}  # iat back-dated for clock skew
             try:

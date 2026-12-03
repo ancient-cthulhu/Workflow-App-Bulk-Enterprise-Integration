@@ -17,14 +17,14 @@ Step-by-step guides: [enterprise onboarding](onboarding-guide/enterprise-onboard
 |`pip install PyYAML`|Always (edited workflows and `veracode.yml` are parsed before they are written)|
 |`pip install veracode-api-signing`|`--create-teams`, `--set-secrets`, `--link-teams-to-workspaces`|
 |`pip install pynacl`|`--set-secrets` (checked at startup)|
-|`pip install "PyJWT[crypto]"`|GitHub App auth (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`)|
+|`pip install "PyJWT[crypto]>=2.15.1"`|GitHub App auth (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`)|
 |`git` on `PATH`|`--import-repo`, and `--fix-repos` when it re-imports a broken repo|
 |`veracode.yml` next to `script.py`|`--import-repo` (onboarding config; without it the repo is imported but the file is skipped) and `--fix-repos`|
 |GitHub org owner rights|Installing the workflow app, org secrets, Actions policy|
 |Veracode Administrator account|Veracode API flags (see [Credentials](#credentials))|
 
 ```bash
-pip install requests PyYAML veracode-api-signing pynacl "PyJWT[crypto]"
+pip install requests PyYAML veracode-api-signing pynacl "PyJWT[crypto]>=2.15.1"
 # or: pip install -r requirements.txt
 ```
 
@@ -105,7 +105,7 @@ export GITHUB_APP_ID=123456
 export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
 ```
 
-`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]"`. Without `--orgs-file`, every org the App is installed on is processed. `--enterprise` discovery needs a PAT (`read:enterprise`) and is refused in App mode. An org without the App gets a `github_app_auth` entry in the report and is retried by `--continue`. Install the App on **All repositories** so it can reach the `veracode` repo it creates.
+`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]>=2.15.1"`. Without `--orgs-file`, every org the App is installed on is processed. `--enterprise` discovery needs a PAT (`read:enterprise`) and is refused in App mode. An org without the App gets a `github_app_auth` entry in the report and is retried by `--continue`. Install the App on **All repositories** so it can reach the `veracode` repo it creates.
 
 |Permission|Access|Needed for|
 |---|---|---|
