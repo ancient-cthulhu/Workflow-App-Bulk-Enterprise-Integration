@@ -57,7 +57,7 @@ pip install requests PyYAML veracode-api-signing pynacl "PyJWT[crypto]>=2.15.1"
      --link-teams-to-workspaces
    ```
 
-4. Install `veracode-workflow-app` in each org using `out/manual_install_links.csv`. The GitHub API cannot install third-party apps, so this step is manual.
+4. Install `veracode-workflow-app` in each org: with an enterprise-installed GitHub App, pass `--install-app` in Step 3 to install it automatically. With a PAT, use `out/manual_install_links.csv` (PATs cannot install third-party apps).
 
 5. Re-run the dry run to confirm. If the apply was interrupted, re-run the same command with `--continue`.
 
@@ -70,7 +70,8 @@ pip install requests PyYAML veracode-api-signing pynacl "PyJWT[crypto]>=2.15.1"
 3. **`--set-teams-*`**: writes `teams:` into the policy and sandbox scan workflows and converts the IaC/Secrets workflow to the Veracode CLI with RBAC.
 4. **`--set-secrets`**: creates or reuses the org's SCA workspace and agent, regenerates the agent token, and sets the `VERACODE_API_ID`, `VERACODE_API_KEY` and `VERACODE_AGENT_TOKEN` org secrets.
 5. **`--link-teams-to-workspaces`**: adds the team to the org's SCA workspace.
-6. **Always**: checks whether the app is installed and whether the Actions policy allows the required actions.
+6. **`--install-app`** *(GitHub App mode)*: installs `veracode-workflow-app` on orgs missing it (with `repository_selection: all`) via the GitHub Enterprise Apps API.
+7. **Always**: checks whether the app is installed and whether the Actions policy allows the required actions.
 
 An import that finished after a timeout is detected on the next run (no `default-veracode.yml` yet), and the missing post-import steps run then.
 
@@ -105,7 +106,9 @@ export GITHUB_APP_ID=123456
 export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
 ```
 
-`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]>=2.15.1"`. Without `--orgs-file`, every org the App is installed on is processed. `--enterprise` discovery needs a PAT (`read:enterprise`) and is refused in App mode. An org without the App gets a `github_app_auth` entry in the report and is retried by `--continue`. Install the App on **All repositories** so it can reach the `veracode` repo it creates.
+`GITHUB_APP_PRIVATE_KEY` takes the PEM text, the PEM on one line with `\n`, or a path to the `.pem` file. The script signs a JWT, looks up each org's installation (`GET /orgs/{org}/installation`), mints a 1-hour installation token per org and caches it, renewing 10 minutes before expiry. Orgs where the App is not installed (or suspended) are reported and skipped; the run continues. Needs `pip install "PyJWT[crypto]>=2.15.1"`. Without `--orgs-file` or `--enterprise`, every org the App is installed on is processed. An org without the App gets a `github_app_auth` entry in the report and is retried by `--continue`. Install the App on **All repositories** so it can reach the `veracode` repo it creates.
+
+When the App is owned by and installed on your **GitHub Enterprise** account with **Enterprise organization installations**, it also mints an enterprise installation token (`GET /enterprises/{enterprise}/installation`) to support `--enterprise` org discovery (`GET /enterprises/{enterprise}/apps/installable_organizations`) and automatic installation of `veracode-workflow-app` via `--install-app` (`POST /enterprises/{enterprise}/apps/organizations/{org}/installations`). If `--enterprise` is omitted with `--install-app`, the script auto-detects the enterprise from the App's enterprise installation. For standalone `--apply --install-app` runs (no other org-scoped apply flags), orgs do not need the rollout App installed individually.
 
 |Permission|Access|Needed for|
 |---|---|---|
@@ -114,6 +117,7 @@ export GITHUB_APP_PRIVATE_KEY="$(cat app.private-key.pem)"
 |Workflows|Read and write|`.github/workflows/*` (teams, IaC RBAC, import, `--fix-repos`)|
 |Administration (organization)|Read|Workflow App installation check, Actions policy|
 |Secrets (organization)|Read and write|`--set-secrets` (read for the status check)|
+|Enterprise organization installations (enterprise)|Read and write|`--install-app` (read for `--enterprise` discovery)|
 
 Startup validation checks these against the App's configured permissions and warns about gaps.
 
@@ -150,6 +154,8 @@ At startup the script validates credentials before touching any org: the GitHub 
 |Flag|Description|
 |---|---|
 |`--import-repo`|Create and import the `veracode` repo. See [What Runs Per Org](#what-runs-per-org).|
+|`--install-app`|Install `veracode-workflow-app` (`repository_selection: all`) on orgs missing it via the GitHub Enterprise Apps API. Requires an enterprise-installed GitHub App (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`) with `Enterprise organization installations: write`.|
+|`--app-client-id CLIENT_ID`|Override the target app `client_id` for `--install-app` (default: auto-resolved from `GET /apps/veracode-workflow-app`).|
 |`--set-teams-auto`|Team = org name.|
 |`--set-teams-file FILE`|Team from `teams_map.csv`; blank rows get no team.|
 |`--set-teams-hybrid FILE`|Team from `teams_map.csv`; blank rows fall back to the org name.|
@@ -166,7 +172,7 @@ At startup the script validates credentials before touching any org: the GitHub 
 
 |Flag|Default|Description|
 |---|---|---|
-|`--enterprise SLUG`|-|Discover orgs from the enterprise (GraphQL).|
+|`--enterprise SLUG`|-|Discover orgs from the enterprise (GraphQL in PAT mode; `/enterprises/{enterprise}/apps/installable_organizations` in GitHub App mode). Also selects the enterprise for `--install-app` (auto-detected if omitted).|
 |`--orgs-file FILE`|-|One org per line, `#` comments allowed. Alone: the org list. With `--enterprise`: a filter.|
 |`--api-base URL`|`$GITHUB_API_BASE` or `https://api.github.com`|GHES: `https://HOST/api/v3`|
 |`--web-base URL`|`$GITHUB_WEB_BASE` or `https://github.com`|GHES: `https://HOST` (used for install links)|
@@ -415,6 +421,7 @@ The audit report is written as JSON Lines during the run (crash-safe) and conver
 |Field|Values|
 |---|---|
 |`veracode_repo.status`|`repo_exists`, `repo_exists_post_import_incomplete` (self-healed this run), `repo_created_and_imported`, `repo_created_import_incomplete` (`main` not visible yet), `repo_created_manual_import_required`, `missing`|
+|`workflow_app.status`|`already_installed`, `installed` (newly installed via `--install-app`), `missing`, `suspended`, `install_failed:<status>`, `error`|
 |`veracode_repo.default_branch_action`|`already_main`, `set_to_main`, `branch_not_found`, `failed`|
 |`teams_injection.action`|`teams_updated_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
 |`teams_injection.files.<file>`|`converted` (IaC only), `teams_updated`, `already_current`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value` (existing `teams:` is not a string or list; left alone), `invalid_yaml` (the edit would not parse or would change other keys; nothing written), `not_found`, `failed:<status>`, `error:<msg>`|

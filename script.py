@@ -459,6 +459,8 @@ class RunStats:
     repo_success: int = 0
     repo_fail: int = 0
     app_installed: int = 0
+    app_newly_installed: int = 0
+    app_install_failed: int = 0
     app_missing: int = 0
     secrets_success: int = 0
     secrets_fail: int = 0
@@ -497,7 +499,7 @@ class RunStats:
 # Step failure counters; any > 0 (or orgs_failed > 0) exits with EXIT_FAILURES.
 _FAILURE_COUNTERS: tuple[str, ...] = (
     "secrets_fail", "yml_failed", "teams_failed", "teams_create_failed_on_platform",
-    "teams_link_failed", "default_branch_failed", "reimports_failed", "orgs_raised",
+    "teams_link_failed", "default_branch_failed", "reimports_failed", "app_install_failed", "orgs_raised",
 )
 EXIT_OK = 0
 EXIT_FAILURES = 3
@@ -559,9 +561,12 @@ class GitHubAppAuth:
         self._lock = threading.Lock()
         self._org_locks: dict = {}
         self._jwt: tuple = ("", 0.0)
-        self._installation_ids: dict = {}  # org.lower() -> installation id
-        self._tokens: dict = {}  # org.lower() -> (token, expires_at epoch, permissions dict)
-        self._not_installed: dict = {}  # org.lower() -> error message, so a missing org costs one lookup
+        self._installation_ids: dict = {}
+        self._tokens: dict = {}
+        self._not_installed: dict = {}
+        self._enterprise_installation_ids: dict = {}
+        self._enterprise_tokens: dict = {}
+        self._enterprise_not_installed: dict = {}
         self._app: dict = {}
         self._opener = urllib.request.build_opener(_NoRedirect())
 
@@ -705,6 +710,53 @@ class GitHubAppAuth:
             url = m.group(1) if m else ""
         return orgs
 
+    def installed_enterprises(self) -> list[str]:
+        enterprises: list[str] = []
+        seen: set[str] = set()
+        url = "/app/installations?per_page=100"
+        for _ in range(_VERACODE_MAX_PAGES):
+            if not url:
+                break
+            data, hdrs = self._call("GET", url, self.jwt)
+            for inst in data or []:
+                account = inst.get("account") or {}
+                slug = account.get("slug") or account.get("login")
+                if inst.get("target_type") == "Enterprise" and not inst.get("suspended_at") and slug:
+                    key = slug.lower()
+                    self._enterprise_installation_ids[key] = int(inst["id"])
+                    if key not in seen:
+                        seen.add(key)
+                        enterprises.append(slug)
+            m = re.search(r'<([^>]+)>;\s*rel="next"', hdrs.get("Link") or "")
+            url = m.group(1) if m else ""
+        return enterprises
+
+    def enterprise_installation_id(self, enterprise: str) -> int:
+        key = enterprise.lower()
+        if key in self._enterprise_not_installed:
+            raise AppNotInstalledError(self._enterprise_not_installed[key])
+        if key not in self._enterprise_installation_ids:
+            data, _ = self._call(
+                "GET", f"/enterprises/{urllib.parse.quote(enterprise)}/installation", self.jwt, ok404=True,
+            )
+            if data and data.get("id"):
+                if data.get("suspended_at"):
+                    self._enterprise_not_installed[key] = (
+                        f"GitHub App {self.app_id} installation on enterprise '{enterprise}' is suspended"
+                    )
+                    raise AppNotInstalledError(self._enterprise_not_installed[key])
+                self._enterprise_installation_ids[key] = int(data["id"])
+            else:
+                self.app()
+                self.installed_enterprises()
+                if key not in self._enterprise_installation_ids:
+                    self._enterprise_not_installed[key] = (
+                        f"GitHub App {self.app_id} is not installed on enterprise '{enterprise}'; "
+                        f"install it on the enterprise account and re-run"
+                    )
+                    raise AppNotInstalledError(self._enterprise_not_installed[key])
+        return self._enterprise_installation_ids[key]
+
     # -- Installation tokens ----------------------------------------------- #
     def _cached(self, key: str):
         entry = self._tokens.get(key)
@@ -749,10 +801,54 @@ class GitHubAppAuth:
             return entry
 
     def invalidate(self, org: str) -> None:
-        """Drop the cached token after a 401 so the next call mints a new one."""
         key = org.lower()
         with self._org_lock(key):
             self._tokens.pop(key, None)
+
+    def _cached_enterprise(self, key: str):
+        entry = self._enterprise_tokens.get(key)
+        return entry if entry and entry[1] - time.time() > self.REFRESH_MARGIN else None
+
+    def enterprise_token(self, enterprise: str) -> str:
+        return self._enterprise_entry(enterprise)[0]
+
+    def enterprise_permissions(self, enterprise: str) -> dict:
+        return dict(self._enterprise_entry(enterprise)[2])
+
+    def _enterprise_entry(self, enterprise: str):
+        key = enterprise.lower()
+        entry = self._cached_enterprise(key)
+        if entry:
+            return entry
+        with self._org_lock(f"enterprise:{key}"):
+            entry = self._cached_enterprise(key)
+            if entry:
+                return entry
+            for attempt in (0, 1):
+                inst = self.enterprise_installation_id(enterprise)
+                try:
+                    data, _ = self._call("POST", f"/app/installations/{inst}/access_tokens", self.jwt)
+                    break
+                except AppAuthError as e:
+                    if attempt == 0 and "HTTP 404" in str(e):
+                        self._enterprise_installation_ids.pop(key, None)
+                        continue
+                    raise AppAuthError(f"cannot mint a token for enterprise '{enterprise}': {e}") from None
+            token = (data or {}).get("token")
+            if not token:
+                raise AppAuthError(f"cannot mint a token for enterprise '{enterprise}': no token in the response")
+            try:
+                expires = self._epoch((data or {}).get("expires_at"))
+            except (TypeError, ValueError):
+                expires = time.time() + 3600
+            entry = (token, expires, (data or {}).get("permissions") or {})
+            self._enterprise_tokens[key] = entry
+            return entry
+
+    def invalidate_enterprise(self, enterprise: str) -> None:
+        key = enterprise.lower()
+        with self._org_lock(f"enterprise:{key}"):
+            self._enterprise_tokens.pop(key, None)
 
     def bot_identity(self, token: str | None = None) -> tuple:
         """(login, noreply email) of the App's bot user, for commit authorship.
@@ -779,16 +875,19 @@ class GitHubAppAuth:
 # ---------------------------------------------------------------------------
 
 class AppToken(str):
-    """An org's installation token that can re-read the cache, so a request retried after a
-    long rate-limit wait (up to the hourly reset) never goes out with an expired token."""
-
-    def __new__(cls, value: str, app: GitHubAppAuth, org: str) -> AppToken:
+    def __new__(cls, value: str, app: GitHubAppAuth, org: str, *, enterprise: bool = False) -> AppToken:
         obj = super().__new__(cls, value)
-        obj.app, obj.org = app, org
+        obj.app, obj.org, obj.is_enterprise = app, org, enterprise
         return obj
 
     def fresh(self) -> str:
-        return self.app.token(self.org)
+        return self.app.enterprise_token(self.org) if self.is_enterprise else self.app.token(self.org)
+
+    def invalidate(self) -> None:
+        if self.is_enterprise:
+            self.app.invalidate_enterprise(self.org)
+        else:
+            self.app.invalidate(self.org)
 
 
 @dataclass
@@ -818,7 +917,10 @@ class RunContext:
     checkpoint_file: Path
     do_iac_rbac: bool = True
     secret_visibility: str = "selected"
-    app: GitHubAppAuth | None = None  # App mode: every org call uses that org's installation token
+    app: GitHubAppAuth | None = None
+    do_install_app: bool = False
+    enterprise: str | None = None
+    app_client_id: str | None = None
     stats: RunStats = field(default_factory=RunStats)
     stats_lock: threading.Lock = field(default_factory=threading.Lock)
     rows_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -834,11 +936,14 @@ class RunContext:
     stop_event: threading.Event = field(default_factory=threading.Event)
 
     def token_for(self, org: str) -> str:
-        """The PAT, or org's installation token (cached; re-minted before its 1h expiry).
-        Fetched per step so a long org run never uses an expired token."""
         if self.app is None:
             return self.token
         return AppToken(self.app.token(org), self.app, org)
+
+    def enterprise_token(self) -> str:
+        if self.app is None or not self.enterprise:
+            raise RuntimeError("Enterprise token requires GitHub App auth and an enterprise slug")
+        return AppToken(self.app.enterprise_token(self.enterprise), self.app, self.enterprise, enterprise=True)
 
     def __post_init__(self) -> None:
         if self.do_set_secrets:
@@ -1149,9 +1254,8 @@ def request(
                 r = _session().request(method, url, headers=headers, timeout=45, **kwargs)
             finally:
                 _rate_limiter.release()
-            # Re-mint an expired/revoked App installation token once on 401.
             if r.status_code == 401 and isinstance(token, AppToken) and not refreshed:
-                token.app.invalidate(token.org)
+                token.invalidate()
                 refreshed = True
                 continue
             if not graphql:
@@ -1310,6 +1414,7 @@ def finalize_report(report_path: Path) -> None:
 CHECKPOINT_VERSION = 2
 _FAILED_ACTION_PREFIXES = (
     "error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml", "read_failed",
+    "install_failed",
 )
 _FAILED_EXACT_VALUES = frozenset({
     "workspace_not_found",
@@ -3616,8 +3721,35 @@ def _read_orgs_file(orgs_file: str) -> list[str]:
     return orgs
 
 
-def list_orgs_for_app(app: GitHubAppAuth, orgs_file: str | None) -> list[str]:
-    """GitHub App mode: the orgs in orgs_file, else every org the App is installed on."""
+def list_enterprise_installable_orgs(api_base: str, enterprise: str, token: str) -> list[str]:
+    url = f"{api_base}/enterprises/{quote(enterprise)}/apps/installable_organizations"
+    orgs = [
+        o["login"]
+        for o in paginate_list(url, token, params={"per_page": 100})
+        if "login" in o
+    ]
+    return orgs
+
+
+def list_orgs_for_app(
+    api_base: str,
+    app: GitHubAppAuth,
+    enterprise: str | None,
+    orgs_file: str | None,
+) -> list[str]:
+    if enterprise:
+        print(f"Discovering orgs via Enterprise Apps API: /enterprises/{enterprise}/apps/installable_organizations")
+        try:
+            ent_tok = AppToken(app.enterprise_token(enterprise), app, enterprise, enterprise=True)
+            orgs = list_enterprise_installable_orgs(api_base, enterprise, ent_tok)
+        except (AppAuthError, RuntimeError) as exc:
+            raise OrgDiscoveryError(
+                f"Cannot list installable orgs for enterprise '{enterprise}': {exc}"
+            ) from None
+        if not orgs:
+            raise OrgDiscoveryError(f"Enterprise '{enterprise}' returned no installable organizations")
+        print(f"[OK] Found {len(orgs)} orgs via Enterprise Apps API")
+        return orgs
     if orgs_file:
         print(f"Reading orgs from file: {orgs_file}")
         orgs = _read_orgs_file(orgs_file)
@@ -3913,16 +4045,123 @@ def manual_install_url(web_base: str, org: str, org_id: int | None = None) -> st
     return f"{web_base}/apps/{APP_SLUG}/installations/new"
 
 
-def check_app_installed(api_base: str, web_base: str, org: str, token: str) -> tuple[bool, dict[str, Any]]:
-    inst = find_app_installation(api_base, org, token, APP_SLUG)
-    if inst:
+def list_enterprise_org_installations(
+    api_base: str, enterprise: str, org: str, token: str,
+) -> list[dict[str, Any]]:
+    try:
+        url = f"{api_base}/enterprises/{quote(enterprise)}/apps/organizations/{quote(org)}/installations"
+        return list(paginate_wrapped(url, token, "installations"))
+    except RuntimeError as exc:
+        raise RuntimeError(f"{org}: cannot list enterprise org installations ({exc})") from None
+
+
+def find_enterprise_app_installation(
+    api_base: str,
+    enterprise: str,
+    org: str,
+    token: str,
+    app_slug: str,
+    client_id: str | None = None,
+) -> dict[str, Any] | None:
+    for inst in list_enterprise_org_installations(api_base, enterprise, org, token):
+        if client_id and inst.get("client_id") == client_id:
+            return inst
+        slug = inst.get("app_slug") or inst.get("app", {}).get("slug")
+        if slug == app_slug:
+            return inst
+    return None
+
+
+def get_app_client_id(api_base: str, app_slug: str, token: str) -> str:
+    url = f"{api_base}/apps/{quote(app_slug)}"
+    r = request("GET", url, token)
+    if r.status_code in (401, 403):
+        headers = {k: v for k, v in gh_headers("").items() if k != "Authorization"}
+        r = _session().request("GET", url, headers=headers, timeout=45)
+    if r.status_code != 200:
+        raise RuntimeError(f"GET /apps/{app_slug} returned HTTP {r.status_code}: {r.text[:200]}")
+    client_id = (r.json() or {}).get("client_id")
+    if not client_id:
+        raise RuntimeError(f"GET /apps/{app_slug} did not return a client_id")
+    return str(client_id)
+
+
+def install_workflow_app(
+    api_base: str,
+    enterprise: str,
+    org: str,
+    token: str,
+    client_id: str,
+    repository_selection: str = "all",
+    log: Callable[[str], None] = tprint,
+) -> tuple[bool, dict[str, Any]]:
+    url = f"{api_base}/enterprises/{quote(enterprise)}/apps/organizations/{quote(org)}/installations"
+    r = request(
+        "POST",
+        url,
+        token,
+        json={"client_id": client_id, "repository_selection": repository_selection},
+    )
+    if r.status_code in (200, 201):
+        data = r.json() if r.content else {}
+        status = "installed" if r.status_code == 201 else "already_installed"
+        inst_id = data.get("id")
+        repo_sel = data.get("repository_selection", repository_selection)
+        if status == "installed":
+            log(f"  [OK] Installed {APP_SLUG} (installation_id={inst_id}, repository_selection={repo_sel})")
+        else:
+            log(f"  [OK] {APP_SLUG} already installed (installation_id={inst_id})")
+        return True, {
+            "status": status,
+            "installation_id": inst_id,
+            "repository_selection": repo_sel,
+        }
+    try:
+        body = r.json()
+        err_msg = body.get("message") or r.text[:200]
+        if body.get("errors"):
+            err_msg = f"{err_msg} ({body['errors']})"
+    except ValueError:
+        err_msg = r.text[:200]
+    log(f"  [ERROR] Failed to install {APP_SLUG} (HTTP {r.status_code}): {err_msg}")
+    return False, {
+        "status": f"install_failed:{r.status_code}",
+        "error": err_msg,
+    }
+
+
+def check_app_installed(
+    api_base: str,
+    web_base: str,
+    org: str,
+    token: str | None,
+    *,
+    enterprise: str | None = None,
+    enterprise_token: str | None = None,
+    client_id: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    if token is not None:
+        inst = find_app_installation(api_base, org, token, APP_SLUG)
+    elif enterprise and enterprise_token:
+        inst = find_enterprise_app_installation(
+            api_base, enterprise, org, enterprise_token, APP_SLUG, client_id=client_id,
+        )
+    else:
+        raise RuntimeError(f"{org}: no token available to check app installation")
+    if inst and not inst.get("suspended_at"):
         return True, {
             "status": "already_installed",
             "installation_id": inst.get("id"),
             "repository_selection": inst.get("repository_selection"),
         }
-    org_id = get_org_id(api_base, org, token)
-    return False, {"status": "missing", "install_url": manual_install_url(web_base, org, org_id)}
+    org_id = get_org_id(api_base, org, token) if token is not None else None
+    details: dict[str, Any] = {
+        "status": "suspended" if inst else "missing",
+        "install_url": manual_install_url(web_base, org, org_id),
+    }
+    if inst:
+        details["installation_id"] = inst.get("id")
+    return False, details
 
 
 # ---------------------------------------------------------------------------
@@ -4099,9 +4338,13 @@ _PERMISSION_LEVEL = {"read": 1, "write": 2, "admin": 3}
 
 
 def required_app_permissions(
-    *, writes_workflows: bool, sets_secrets: bool, creates_repo: bool,
+    *,
+    writes_workflows: bool,
+    sets_secrets: bool,
+    creates_repo: bool,
+    installs_app: bool = False,
+    enterprise_discovery: bool = False,
 ) -> dict[str, tuple[str, str]]:
-    """GitHub App permission -> (minimum level, what it is needed for). PAT scopes map to these."""
     perms = {
         "contents": ("write", "veracode.yml and the veracode repo contents"),
         "organization_administration": ("read", "Workflow App installation check, Actions policy"),
@@ -4111,6 +4354,14 @@ def required_app_permissions(
         perms["workflows"] = ("write", "writing .github/workflows/* in the veracode repo")
     if creates_repo or writes_workflows:
         perms["administration"] = ("write", "creating the veracode repo, setting its default branch")
+    if installs_app:
+        perms["enterprise_organization_installations"] = (
+            "write", f"installing {APP_SLUG} via the Enterprise Apps API",
+        )
+    elif enterprise_discovery:
+        perms["enterprise_organization_installations"] = (
+            "read", "--enterprise org discovery via the Enterprise Apps API",
+        )
     return perms
 
 
@@ -4261,20 +4512,32 @@ def process_org(
         "timestamp_readable": now.strftime("%Y-%m-%d %H:%M:%S %A"),
     }
 
+    has_org_token = True
     if ctx.app is not None:
         try:
-            ctx.app.token(org)  # a missing install is looked up once, then cached
+            ctx.app.token(org)
         except AppAuthError as exc:
-            status = "not_installed" if isinstance(exc, AppNotInstalledError) else "auth_failed"
-            entry["github_app_auth"] = {"status": status, "error": str(exc)}
-            buf.add(f"  [ERROR] {exc}")
-            with ctx.report_lock:
-                append_report_entry(ctx.report_path, entry)
-            with ctx.stats_lock:
-                ctx.stats.processed += 1
-                ctx.stats.orgs_failed += 1
-            record_org_result(ctx, org, True, log=buf.add)
-            return
+            only_enterprise_actions = (
+                ctx.do_install_app
+                and not ctx.do_fix_repos
+                and not ctx.do_apply_repo
+                and not ctx.do_set_teams
+                and not ctx.do_update_yml
+                and not ctx.do_set_secrets
+            )
+            if only_enterprise_actions and isinstance(exc, AppNotInstalledError):
+                has_org_token = False
+            else:
+                status = "not_installed" if isinstance(exc, AppNotInstalledError) else "auth_failed"
+                entry["github_app_auth"] = {"status": status, "error": str(exc)}
+                buf.add(f"  [ERROR] {exc}")
+                with ctx.report_lock:
+                    append_report_entry(ctx.report_path, entry)
+                with ctx.stats_lock:
+                    ctx.stats.processed += 1
+                    ctx.stats.orgs_failed += 1
+                record_org_result(ctx, org, True, log=buf.add)
+                return
 
     if ctx.do_set_teams or ctx.do_create_teams:
         if ctx.teams_mode == "auto":
@@ -4377,9 +4640,8 @@ def process_org(
                 ctx.stats.fix_repos_checked += 1
             buf.add(f"  Fix-repos error: {str(exc)[:80]}")
 
-    # --- Repo import ----------------------------------------------------------
     repo_confirmed_present = False
-    if not ctx.do_fix_repos:
+    if not ctx.do_fix_repos and has_org_token:
         try:
             repo_ok, repo_details = ensure_veracode_repo_imported(
                 ctx.api_base, org, ctx.token_for(org),
@@ -4472,53 +4734,86 @@ def process_org(
                 ctx.stats.teams_failed += 1
             buf.add(f"  Teams injection error: {str(exc)[:80]}")
 
-    # --- App install check ----------------------------------------------------
     try:
-        app_ok, app_details = check_app_installed(ctx.api_base, ctx.web_base, org, ctx.token_for(org))
+        org_tok = ctx.token_for(org) if has_org_token else None
+        ent_tok = ctx.enterprise_token() if (ctx.enterprise and ctx.app is not None) else None
+        app_ok, app_details = check_app_installed(
+            ctx.api_base,
+            ctx.web_base,
+            org,
+            org_tok,
+            enterprise=ctx.enterprise,
+            enterprise_token=ent_tok,
+            client_id=ctx.app_client_id,
+        )
+        if not app_ok and ctx.do_install_app and ctx.enterprise and ctx.app_client_id:
+            fallback_url = app_details.get("install_url")
+            app_ok, install_details = install_workflow_app(
+                ctx.api_base,
+                ctx.enterprise,
+                org,
+                ent_tok or ctx.enterprise_token(),
+                ctx.app_client_id,
+                log=buf.add,
+            )
+            if not app_ok and fallback_url:
+                install_details.setdefault("install_url", fallback_url)
+            app_details = install_details
         entry["workflow_app"] = {"installed": app_ok, **app_details}
         with ctx.stats_lock:
             if app_ok:
                 ctx.stats.app_installed += 1
+                if app_details.get("status") == "installed":
+                    ctx.stats.app_newly_installed += 1
             else:
                 ctx.stats.app_missing += 1
+                if str(app_details.get("status", "")).startswith("install_failed"):
+                    ctx.stats.app_install_failed += 1
         if not app_ok:
+            note = str(app_details.get("status") or "missing")
+            if app_details.get("error"):
+                note = f"{note}: {app_details['error']}"
             with ctx.rows_lock:
-                ctx.missing_app_rows.append([org, APP_SLUG, "missing"])
-                ctx.manual_links_rows.append([org, app_details["install_url"], "manual_install_required"])
+                ctx.missing_app_rows.append([org, APP_SLUG, note])
+                if app_details.get("install_url"):
+                    reason = "install_failed_manual_fallback" if ctx.do_install_app else "manual_install_required"
+                    ctx.manual_links_rows.append([org, app_details["install_url"], reason])
     except Exception as exc:
         entry["workflow_app"] = {"installed": None, "status": "error", "error": str(exc)}
         with ctx.rows_lock:
             ctx.missing_app_rows.append([org, APP_SLUG, f"error:{exc}"])
         with ctx.stats_lock:
             ctx.stats.app_missing += 1
+            if ctx.do_install_app:
+                ctx.stats.app_install_failed += 1
         buf.add(f"  App check error: {str(exc)[:80]}")
 
-    # --- Actions allowlist prerequisite check (warn-only) ---------------------
-    try:
-        allow = check_actions_allowlist(ctx.api_base, org, ctx.token_for(org))
-        entry["actions_allowlist"] = allow
-        status = allow["status"]
-        blocking = ("local_only", "selected_missing", "actions_disabled", "repo_not_enabled")
-        with ctx.stats_lock:
-            if status in ("all_allowed", "selected_ok"):
-                ctx.stats.actions_allowed += 1
-            elif status == "no_permission":
-                ctx.stats.actions_no_permission += 1
-            elif status in blocking:
-                ctx.stats.actions_missing += 1
-        if status in blocking:
-            missing = allow.get("missing", [])
-            preview = ", ".join(missing[:4]) + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
-            buf.add(f"  [WARNING] Actions allowlist incomplete - integration will break: {allow['detail']}")
-            if preview:
-                buf.add(f"            Missing: {preview}")
-            with ctx.rows_lock:
-                ctx.actions_allowlist_rows.append(
-                    [org, status, "; ".join(missing) if missing else allow.get("detail", "")]
-                )
-    except Exception as exc:
-        entry["actions_allowlist"] = {"status": "error", "missing": [], "detail": str(exc)[:120]}
-        buf.add(f"  Actions allowlist check error: {str(exc)[:80]}")
+    if has_org_token:
+        try:
+            allow = check_actions_allowlist(ctx.api_base, org, ctx.token_for(org))
+            entry["actions_allowlist"] = allow
+            status = allow["status"]
+            blocking = ("local_only", "selected_missing", "actions_disabled", "repo_not_enabled")
+            with ctx.stats_lock:
+                if status in ("all_allowed", "selected_ok"):
+                    ctx.stats.actions_allowed += 1
+                elif status == "no_permission":
+                    ctx.stats.actions_no_permission += 1
+                elif status in blocking:
+                    ctx.stats.actions_missing += 1
+            if status in blocking:
+                missing = allow.get("missing", [])
+                preview = ", ".join(missing[:4]) + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
+                buf.add(f"  [WARNING] Actions allowlist incomplete - integration will break: {allow['detail']}")
+                if preview:
+                    buf.add(f"            Missing: {preview}")
+                with ctx.rows_lock:
+                    ctx.actions_allowlist_rows.append(
+                        [org, status, "; ".join(missing) if missing else allow.get("detail", "")]
+                    )
+        except Exception as exc:
+            entry["actions_allowlist"] = {"status": "error", "missing": [], "detail": str(exc)[:120]}
+            buf.add(f"  Actions allowlist check error: {str(exc)[:80]}")
 
     # --- veracode.yml update --------------------------------------------------
     if ctx.do_update_yml and ctx.yml_content and not ctx.do_fix_repos:
@@ -4544,8 +4839,7 @@ def process_org(
                 ctx.stats.yml_failed += 1
             buf.add(f"  veracode.yml update error: {str(exc)[:80]}")
 
-    # --- Secrets --------------------------------------------------------------
-    if ctx.dry_run or ctx.do_set_secrets:
+    if (ctx.dry_run and has_org_token) or ctx.do_set_secrets:
         try:
             if ctx.dry_run:
                 results = check_veracode_secrets_status(ctx.api_base, org, ctx.token_for(org))
@@ -4682,8 +4976,15 @@ def process_org(
         )
         return
 
-    repo_status = "[OK]" if entry.get("veracode_repo", {}).get("present") else "[FAIL]"
-    app_status = "[OK]" if entry.get("workflow_app", {}).get("installed") else "[FAIL]"
+    wf_info = entry.get("workflow_app", {})
+    if wf_info.get("installed"):
+        app_status = "[OK] (installed)" if wf_info.get("status") == "installed" else "[OK]"
+    else:
+        app_status = "[FAIL]"
+    repo_part = ""
+    if "veracode_repo" in entry:
+        repo_status = "[OK]" if entry.get("veracode_repo", {}).get("present") else "[FAIL]"
+        repo_part = f"Repo: {repo_status}"
 
     teams_detail = ""
     if ctx.do_set_teams:
@@ -4742,7 +5043,11 @@ def process_org(
         else:
             secrets_status = "  Secrets: [FAIL]"
 
-    buf.add(f"  Repo: {repo_status}{teams_detail}{platform_team_detail}{link_detail}  App: {app_status}{yml_status}{secrets_status}")
+    prefix_part = f"  {repo_part}{teams_detail}{platform_team_detail}{link_detail}  " if repo_part else f"  {teams_detail.lstrip()}{platform_team_detail}{link_detail}"
+    if prefix_part.strip():
+        buf.add(f"{prefix_part.rstrip()}  App: {app_status}{yml_status}{secrets_status}")
+    else:
+        buf.add(f"  App: {app_status}{yml_status}{secrets_status}")
 
 
 # ---------------------------------------------------------------------------
@@ -4757,6 +5062,13 @@ def main() -> None:
 
     ap.add_argument("--import-repo", action="store_true",
                     help="[apply] Create and import the 'veracode' repo if missing.")
+    ap.add_argument("--install-app", action="store_true",
+                    help=f"[apply] Install {APP_SLUG} on each org missing it via the GitHub Enterprise "
+                         "Apps API. Requires GitHub App auth (GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY) "
+                         "installed on the enterprise with 'Enterprise organization installations: write'.")
+    ap.add_argument("--app-client-id", default=None, metavar="CLIENT_ID",
+                    help=f"Override the GitHub App client_id for --install-app "
+                         f"(default: resolved from GET /apps/{APP_SLUG}).")
 
     teams_group = ap.add_mutually_exclusive_group()
     teams_group.add_argument("--set-teams-auto", action="store_true",
@@ -4883,18 +5195,25 @@ def main() -> None:
     if app is None and not token:
         print(f"ERROR: Set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, or {args.token_env}.", file=sys.stderr)
         sys.exit(1)
-    if app is not None and args.enterprise:
-        print("ERROR: --enterprise org discovery needs a PAT with read:enterprise. With a GitHub App, "
-              "pass --orgs-file, or omit both to target every org the App is installed on.", file=sys.stderr)
-        sys.exit(1)
-
     do_apply_repo = bool(args.apply and args.import_repo)
+    do_install_app = bool(args.apply and args.install_app)
     do_set_secrets = bool(args.apply and args.set_secrets)
     do_set_teams = bool(args.apply and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_update_yml = bool(args.apply and args.update_veracode_yml is not None)
     do_create_teams = bool(args.apply and args.create_teams and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_link_teams = bool(args.apply and args.link_teams_to_workspaces and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_fix_repos = bool(args.fix_repos)
+
+    if do_install_app and app is None:
+        print(
+            "ERROR: --install-app requires GitHub App auth (GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY) "
+            "installed on the enterprise with 'Enterprise organization installations: write' permission. "
+            "PATs cannot install third-party apps.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    enterprise: str | None = (args.enterprise or "").strip() or None
 
     if args.set_teams_auto:
         teams_mode = "auto"
@@ -5018,6 +5337,11 @@ def main() -> None:
             print("  Link teams->workspaces: YES (via Veracode SCA API)")
         if do_update_yml:
             print(f"  Update veracode.yml   : YES (source: {yml_source_label})")
+        if do_install_app:
+            ent_label = enterprise or "auto-detect from Enterprise App installation"
+            print(f"  Install workflow app  : YES ({APP_SLUG} via Enterprise Apps API, enterprise: {ent_label})")
+        else:
+            print("  Install workflow app  : NO (--install-app)")
         print(f"  Set Veracode secrets  : {'YES' if do_set_secrets else 'NO (--set-secrets)'}")
     elif do_fix_repos:
         print("  Fix existing repos    : DRY-RUN (audit only, no changes)")
@@ -5064,6 +5388,8 @@ def main() -> None:
             writes_workflows=bool(args.apply and (do_apply_repo or do_set_teams or do_fix_repos)),
             sets_secrets=do_set_secrets,
             creates_repo=do_apply_repo,
+            installs_app=do_install_app,
+            enterprise_discovery=bool(args.enterprise),
         ),
     )
     if not validation_ok:
@@ -5073,14 +5399,69 @@ def main() -> None:
         print("\nPlease fix the credential issues and try again.", file=sys.stderr)
         sys.exit(1)
 
+    app_client_id: str | None = (args.app_client_id or "").strip() or None
+    if app is not None and (do_install_app or enterprise):
+        if do_install_app and not enterprise:
+            try:
+                detected_enterprises = app.installed_enterprises()
+            except AppAuthError as exc:
+                print(f"\n[ERROR] Could not detect enterprise installation for GitHub App: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if not detected_enterprises:
+                print(
+                    "\n[ERROR] --install-app requires the GitHub App to be installed on your enterprise account. "
+                    "No active Enterprise installation was found (install it on the enterprise and pass --enterprise SLUG if needed).",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if len(detected_enterprises) > 1:
+                print(
+                    f"\n[ERROR] GitHub App is installed on multiple enterprises ({', '.join(detected_enterprises)}). "
+                    "Pass --enterprise SLUG to choose one.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            enterprise = detected_enterprises[0]
+            print(f"[install-app] Detected enterprise from GitHub App installation: {enterprise}")
+
+        assert enterprise is not None
+        try:
+            ent_token_str = app.enterprise_token(enterprise)
+            ent_perms = app.enterprise_permissions(enterprise)
+        except AppAuthError as exc:
+            print(f"\n[ERROR] Enterprise GitHub App auth failed for '{enterprise}': {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(f"  [OK] GitHub App enterprise installation valid (enterprise: {enterprise})")
+        needed_ent_level = "write" if do_install_app else "read"
+        granted_ent_level = ent_perms.get("enterprise_organization_installations", "")
+        if _PERMISSION_LEVEL.get(granted_ent_level, 0) < _PERMISSION_LEVEL[needed_ent_level]:
+            print(
+                f"  [WARN] Enterprise installation token lacks 'enterprise_organization_installations: {needed_ent_level}' "
+                f"(granted: {granted_ent_level or 'none'}) - enterprise app calls will fail"
+            )
+
+        if do_install_app:
+            if not app_client_id:
+                try:
+                    ent_tok = AppToken(ent_token_str, app, enterprise, enterprise=True)
+                    app_client_id = get_app_client_id(api_base, APP_SLUG, ent_tok)
+                except RuntimeError as exc:
+                    print(
+                        f"\n[ERROR] Could not resolve client_id for '{APP_SLUG}': {exc}\n"
+                        "        Pass --app-client-id CLIENT_ID explicitly if needed.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            print(f"[install-app] Target app: {APP_SLUG} (client_id: {app_client_id}, enterprise: {enterprise})\n")
+
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
 
     try:
         if app is not None:
-            all_orgs = list_orgs_for_app(app, args.orgs_file)
+            all_orgs = list_orgs_for_app(api_base, app, enterprise if args.enterprise else None, args.orgs_file)
         else:
-            all_orgs = list_orgs(api_base, token, args.enterprise, args.orgs_file)
+            all_orgs = list_orgs(api_base, token, enterprise, args.orgs_file)
     except OrgDiscoveryError as exc:
         print(f"\n[ERROR] {exc}", file=sys.stderr)
         sys.exit(2)
@@ -5108,7 +5489,7 @@ def main() -> None:
     checkpoint_file = outdir / "checkpoint.json"
     start_index = 0
     run_actions = [name for name, on in (
-        ("import-repo", do_apply_repo), ("set-secrets", do_set_secrets),
+        ("import-repo", do_apply_repo), ("install-app", do_install_app), ("set-secrets", do_set_secrets),
         (f"set-teams-{teams_mode}", teams_mode != "none" and (do_set_teams or do_fix_repos)),
         ("team-prefix=" + args.team_prefix, bool(args.team_prefix)),
         ("skip-iac-rbac", bool(args.skip_iac_rbac)), ("update-veracode-yml", do_update_yml),
@@ -5166,6 +5547,8 @@ def main() -> None:
                 print("  - Convert IaC/Secrets workflow to Veracode CLI with RBAC (--app-name --create-app --teams)")
         if do_update_yml:
             print(f"  - Push veracode.yml from {yml_source_label}")
+        if do_install_app:
+            print(f"  - Install {APP_SLUG} on orgs missing it (enterprise: {enterprise})")
         if do_set_secrets:
             print("  - Set/overwrite Veracode org secrets")
         print("\nType 'yes' to continue (anything else will cancel): ", end="")
@@ -5205,6 +5588,9 @@ def main() -> None:
         secret_visibility=args.secret_visibility,
         stats=RunStats(total_orgs=total_orgs),
         app=app,
+        do_install_app=do_install_app,
+        enterprise=enterprise,
+        app_client_id=app_client_id,
     )
     # Seed from the checkpoint so a resumed run keeps the earlier runs' progress.
     ctx.checkpoint_meta = checkpoint_meta
@@ -5340,7 +5726,13 @@ def main() -> None:
 
     app_total = st.app_installed + st.app_missing
     if app_total > 0:
-        print(f"Workflow App    : {st.app_installed} installed, {st.app_missing} missing (see manual_install_links.csv)")
+        installed_detail = f" ({st.app_newly_installed} newly installed)" if st.app_newly_installed else ""
+        failed_detail = f", {st.app_install_failed} install failed" if st.app_install_failed else ""
+        missing_hint = " (see manual_install_links.csv)" if st.app_missing else ""
+        print(
+            f"Workflow App    : {st.app_installed} installed{installed_detail}, "
+            f"{st.app_missing} missing{failed_detail}{missing_hint}"
+        )
 
     actions_total = st.actions_allowed + st.actions_missing + st.actions_no_permission
     if actions_total > 0:

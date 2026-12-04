@@ -104,7 +104,9 @@ The script asks you to type `yes` before changing anything. If the run is interr
 
 ## Step 3: Install the app and verify
 
-Org owners install `veracode-workflow-app` from the links in `out/manual_install_links.csv`. For a large enterprise, send each org owner their row.
+With an **enterprise-installed GitHub App** (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` with `Enterprise organization installations: write`), add `--install-app` to Step 2 (or run `python script.py --apply --enterprise YOUR-ENTERPRISE --orgs-file rollout-orgs.txt --install-app`) to install `veracode-workflow-app` automatically across all orgs.
+
+With a **PAT**, org owners install `veracode-workflow-app` from the links in `out/manual_install_links.csv`. For a large enterprise, send each org owner their row.
 
 Then verify:
 
