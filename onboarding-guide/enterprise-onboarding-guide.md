@@ -34,7 +34,7 @@ Use `--enterprise` only when a central team is onboarding all (or most) orgs and
 | git | On the PATH, with outbound access to github.com | - |
 
 ```bash
-pip install requests veracode-api-signing pynacl
+pip install requests PyYAML veracode-api-signing pynacl
 
 export GITHUB_TOKEN="..."
 export VERACODE_API_ID="admin_api_id"

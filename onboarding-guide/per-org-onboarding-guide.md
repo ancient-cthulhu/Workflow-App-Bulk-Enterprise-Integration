@@ -19,7 +19,7 @@ Onboarding is three steps:
 | git | On the PATH, with outbound access to github.com | - |
 
 ```bash
-pip install requests veracode-api-signing pynacl
+pip install requests PyYAML veracode-api-signing pynacl
 
 export GITHUB_TOKEN="..."
 export VERACODE_API_ID="admin_api_id"
