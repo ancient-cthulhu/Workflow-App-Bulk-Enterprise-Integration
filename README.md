@@ -205,7 +205,9 @@ With a `--set-teams-*` flag, the script replaces the `veracode/container_iac_sec
 veracode scan ... --app-name "<profile_name, default org/repo>" --create-app --teams "<resolved teams>"
 ```
 
-- Policy, build-break settings and the results artifact behave as before. The step needs CLI 2.55.0+, installed from `tools.veracode.com` on each run.
+- Policy, build-break settings and the results artifact behave as before. Like the action, it scans twice (JSON and table output) and writes five SBOM files.
+- The step needs CLI 2.55.0+, installed from `tools.veracode.com` on each run (as the action does). The Veracode CLI has no Linux ARM build, so use x64 Linux, Windows or macOS runners.
+- `--teams` only applies when `--create-app` creates the profile. For an existing profile, access follows the teams already assigned to it. With no teams value, the CLI needs `--teams` if the API user is in more than one team.
 - Re-runs only update `VERACODE_TEAMS` in the step (a trailing `# comment` on that line is kept). Use `--skip-iac-rbac` to leave the workflow untouched.
 - The step is named `Run Veracode IaC/Secrets Scanning (team RBAC)` (id `veracode_iac_scan`, marker comment `# veracode-iac-rbac`) so Workflow-App-Upstream-Sync sees it as a customised step rather than upstream's. Files converted by older versions (step without the suffix) are recognised as already converted.
 - The file's line endings (LF or CRLF) are preserved.
@@ -438,7 +440,8 @@ python script.py --apply --enterprise your-enterprise-slug \
 |`reimport_action` is `failed:Push rejected ...`|`veracode/main` has diverged from upstream. `--fix-repos` never force-pushes; reset `main` manually (or delete and re-create the repo with `--import-repo`) if you really want the upstream content.|
 |`reimport_action` is `unknown:workflow_check_<status>`|GitHub returned an error instead of `200`/`404` for the workflow files. Re-run later; check token scopes if it is `403`.|
 |IaC scan fails: `Veracode CLI ... Version 2.55.0 or later is required`|The runner got an old CLI. Check runner access to `tools.veracode.com`.|
-|Team cannot see IaC results|Check the team is assigned to the profile and the user is in the team. Results are under **Container & IaC Analysis**.|
+|IaC scan fails: `Veracode CLI installation failed` on an ARM runner|The Veracode CLI has no Linux ARM build. Use an x64 runner (`default_runs_on` in `veracode.yml`).|
+|Team cannot see IaC results|Check the team is assigned to the profile and the user is in the team. `--teams` only applies when the profile is created, so add teams to an existing profile in the platform. Results are under **Container & IaC Analysis**.|
 
 -----
 

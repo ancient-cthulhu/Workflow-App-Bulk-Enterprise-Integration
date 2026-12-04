@@ -2316,9 +2316,9 @@ def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value:
 # The upstream workflow runs veracode/container_iac_secrets_scanning, which has
 # no way to link results to an application profile. RBAC for container and IaC
 # scans needs `veracode scan --app-name ... --create-app --teams ...` (CLI
-# 2.55.0+), so the action step is replaced with the CLI step block below. The
-# block is identical to the one in the reference
-# .github/workflows/veracode-iac-secrets-scan.yml shipped with this script.
+# 2.55.0+), so the action step is replaced with the CLI step block below. This
+# block replaces the action step in the org's `veracode` repo
+# .github/workflows/veracode-iac-secrets-scan.yml.
 
 IAC_WORKFLOW_PATH = ".github/workflows/veracode-iac-secrets-scan.yml"
 _IAC_RBAC_MARKER = "# veracode-iac-rbac"
@@ -2343,7 +2343,8 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           VERACODE_API_KEY_SECRET: ${{ secrets.VERACODE_API_KEY }}
           # Application profile used by the static and SCA scans (default: <org>/<repo>).
           VERACODE_APP_NAME: ${{ github.event.client_payload.user_config.profile_name || github.event.client_payload.repository.full_name }}
-          # Comma-separated Veracode team names. Empty: the profile is assigned to all teams of the API user.
+          # Comma-separated Veracode team names, assigned only when the profile is created.
+          # Empty: no --teams; the CLI needs it when the API user is in more than one team.
           VERACODE_TEAMS: ""
           VERACODE_POLICY: ${{ github.event.client_payload.policy_name }}
           FAIL_BUILD: ${{ github.event.client_payload.user_config.break_build_policy_findings }}
@@ -2440,7 +2441,7 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
               rbac_args+=(--teams "$TEAMS")
             fi
             echo "Application profile: $APP_NAME"
-            echo "Teams: ${TEAMS:-<none: all teams of the API user>}"
+            echo "Teams: ${TEAMS:-<none>} (applied only when the profile is created)"
           else
             echo "::warning::No application profile name available; results will only be visible to Security Leads."
           fi
@@ -2492,6 +2493,7 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           }
 
           # --- Scans --------------------------------------------------------------------
+          # Two scans, like the action: the CLI writes one --format per run (json, table).
           run_scan "json" scan --source ./ --type directory --format json --output "$RESULTS_DIR/results.json" --temp "$CACHE_DIR" ${policy_args[@]+"${policy_args[@]}"}
           run_scan "table" scan --source ./ --type directory --format table --output "$RESULTS_DIR/results.txt" --temp "$CACHE_DIR" ${policy_args[@]+"${policy_args[@]}"}
 
