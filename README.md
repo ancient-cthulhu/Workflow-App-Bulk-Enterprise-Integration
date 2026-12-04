@@ -18,7 +18,7 @@ Step-by-step guides: [enterprise onboarding](onboarding-guide/enterprise-onboard
 |`pip install veracode-api-signing`|`--create-teams`, `--set-secrets`, `--link-teams-to-workspaces`|
 |`pip install pynacl`|`--set-secrets` (checked at startup)|
 |`pip install "PyJWT[crypto]>=2.15.1"`|GitHub App auth (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`)|
-|`git` on `PATH`|`--import-repo`, and `--fix-repos` when it re-imports a broken repo|
+|`git` (>= 2.31) on `PATH`|`--import-repo`, and `--fix-repos` when it re-imports a broken repo|
 |`veracode.yml` next to `script.py`|`--import-repo` (onboarding config; without it the repo is imported but the file is skipped) and `--fix-repos`|
 |GitHub org owner rights|Installing the workflow app, org secrets, Actions policy|
 |Veracode Administrator account|Veracode API flags (see [Credentials](#credentials))|
@@ -217,7 +217,7 @@ Grants the team visibility into the org's agent-based SCA workspace results. Thi
 
 - Finds the workspace by **org name** and the team by the **resolved team value**. With `--team-prefix`, the team (`gh-acme-dev`) and the workspace (`acme-dev`) have different names, which is expected.
 - Creates neither. A missing workspace is reported as `workspace_not_found` (run `--set-secrets` first); a missing team as `team_not_found`.
-- In the same run as `--create-teams` and `--set-secrets`, it reuses their IDs without extra lookups.
+- In the same run as `--set-secrets`, it reuses the captured workspace ID without an extra lookup; the SCA team ID is resolved by name via `/srcclr/v3/teams` (with automatic retry when `--create-teams` ran in the same run).
 - Summary line: `Team<->Workspace: 142 linked, 11 already linked, 3 failed (of 156 orgs)`.
 
 ### IaC/Secrets RBAC
@@ -373,7 +373,7 @@ python script.py --apply --enterprise YOUR-ENTERPRISE \
 |Concurrent requests|100|50|
 |Veracode REST|500/min per IP|200/min|
 
-Veracode calls (`api.veracode.com`) do not count against the GitHub budget. With several workers, log lines arrive out of order. The `[N/TOTAL]` prefix shows the submission order, and the report has one entry per org.
+Veracode calls (`api.veracode.com` or `api.veracode.eu`, auto-detected from the API ID prefix, or overridden via `VERACODE_API_BASE`) do not count against the GitHub budget. With several workers, log lines arrive out of order. The `[N/TOTAL]` prefix shows the submission order, and the report has one entry per org.
 
 -----
 
@@ -440,7 +440,7 @@ python script.py --apply --enterprise your-enterprise-slug \
 **Outbound access needed from the machine running the script:**
 - `github.com` for `--import-repo`, which clones the upstream template. Without it, mirror the template internally or create the repos manually.
 - `raw.githubusercontent.com` for `--update-veracode-yml` without `FILE`.
-- `api.veracode.com` for `--create-teams`, `--set-secrets` and `--link-teams-to-workspaces`.
+- `api.veracode.com` (or `api.veracode.eu` for EU credentials, or `VERACODE_API_BASE` if overridden) for `--create-teams`, `--set-secrets` and `--link-teams-to-workspaces`.
 
 -----
 

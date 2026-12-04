@@ -59,9 +59,7 @@ _VERACODE_SECRET_NAMES: tuple[str, ...] = (
     "VERACODE_AGENT_TOKEN",
 )
 
-# GitHub Actions the integration requires to be allowlisted when an org uses
-# the "selected" actions policy. github.com-owned actions (actions/*) are
-# covered by the github_owned_allowed flag and are not listed here.
+# Required actions under the "selected" policy (actions/* skipped when github_owned_allowed is true).
 _REQUIRED_ACTION_PATTERNS: tuple[str, ...] = (
     "actions/checkout@*",
     "actions/download-artifact@*",
@@ -141,19 +139,19 @@ class _SlidingWindow:
             events.popleft()
 
     def add(self) -> None:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             self._events.append(now)
             self._prune_locked(now - self.window)
 
     def count(self) -> int:
-        cutoff = time.time() - self.window
+        cutoff = time.monotonic() - self.window
         with self._lock:
             self._prune_locked(cutoff)
             return len(self._events)
 
     def oldest_in_window(self) -> float | None:
-        cutoff = time.time() - self.window
+        cutoff = time.monotonic() - self.window
         with self._lock:
             self._prune_locked(cutoff)
             return self._events[0] if self._events else None
@@ -175,20 +173,20 @@ class _WeightedSlidingWindow:
             self._total -= events.popleft()[1]
 
     def add(self, points: int) -> None:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             self._events.append((now, points))
             self._total += points
             self._prune_locked(now - self.window)
 
     def count(self) -> int:
-        cutoff = time.time() - self.window
+        cutoff = time.monotonic() - self.window
         with self._lock:
             self._prune_locked(cutoff)
             return self._total
 
     def oldest_in_window(self) -> float | None:
-        cutoff = time.time() - self.window
+        cutoff = time.monotonic() - self.window
         with self._lock:
             self._prune_locked(cutoff)
             return self._events[0][0] if self._events else None
@@ -226,16 +224,16 @@ class _RateLimiter:
         self._last_warn_ts: float = 0.0
 
     def _warn(self, msg: str) -> None:
-        now = time.time()
+        now = time.monotonic()
         with self._warn_lock:
-            if now - self._last_warn_ts < 10:
+            if self._last_warn_ts and now - self._last_warn_ts < 10:
                 return
             self._last_warn_ts = now
         tprint(msg)
 
     def acquire(self, method: str, graphql: bool = False) -> None:
         """Block until safe. `graphql` bills to the GraphQL bucket, not REST
-        content-creation, even though it is an HTTP POST.
+        core hourly or REST content-creation, even though it is an HTTP POST.
 
         Caps are checked then incremented without a lock across both steps, so
         N workers can overshoot by at most N-1. The 0.75-0.80 safety fractions
@@ -251,15 +249,18 @@ class _RateLimiter:
         points_cap = self.graphql_points_min_cap if graphql else self.points_min_cap
         points_label = "GraphQL" if graphql else "REST"
 
-        # Hourly primary budget
-        while True:
-            if self.hourly.count() < self.hourly_cap:
-                break
-            oldest = self.hourly.oldest_in_window()
-            wait = max((oldest + 3600) - time.time(), 1.0) if oldest else 5.0
-            self._warn(f"  [RATE LIMIT] Hourly safe budget reached ({self.hourly_cap} req/hour). "
-                       f"Waiting {int(wait)}s.")
-            time.sleep(min(wait, 30))
+        # REST hourly primary budget (GraphQL uses its own hourly bucket)
+        if not graphql:
+            while True:
+                with self._limit_lock:
+                    hourly_cap = self.hourly_cap
+                if self.hourly.count() < hourly_cap:
+                    break
+                oldest = self.hourly.oldest_in_window()
+                wait = max((oldest + 3600) - time.monotonic(), 1.0) if oldest is not None else 5.0
+                self._warn(f"  [RATE LIMIT] Hourly safe budget reached ({hourly_cap} req/hour). "
+                           f"Waiting {int(wait)}s.")
+                time.sleep(min(wait, 30))
 
         if is_content:
             # Per-minute content creation budget (the binding constraint)
@@ -267,7 +268,7 @@ class _RateLimiter:
                 if self.content_minute.count() < self.content_min_cap:
                     break
                 oldest = self.content_minute.oldest_in_window()
-                wait = max((oldest + 60) - time.time(), 1.0) if oldest else 2.0
+                wait = max((oldest + 60) - time.monotonic(), 1.0) if oldest is not None else 2.0
                 self._warn(f"  [RATE LIMIT] Content-write minute budget reached "
                            f"({self.content_min_cap}/min). Pacing for {wait:.1f}s.")
                 time.sleep(min(wait, 10))
@@ -277,7 +278,7 @@ class _RateLimiter:
                 if self.content_hour.count() < self.content_hour_cap:
                     break
                 oldest = self.content_hour.oldest_in_window()
-                wait = max((oldest + 3600) - time.time(), 1.0) if oldest else 30.0
+                wait = max((oldest + 3600) - time.monotonic(), 1.0) if oldest is not None else 30.0
                 self._warn(f"  [RATE LIMIT] Content-write hourly budget reached "
                            f"({self.content_hour_cap}/hour). Waiting {int(wait)}s.")
                 time.sleep(min(wait, 60))
@@ -288,13 +289,14 @@ class _RateLimiter:
             if points_window.count() + points <= points_cap:
                 break
             oldest = points_window.oldest_in_window()
-            wait = max((oldest + 60) - time.time(), 1.0) if oldest else 2.0
+            wait = max((oldest + 60) - time.monotonic(), 1.0) if oldest is not None else 2.0
             self._warn(f"  [RATE LIMIT] {points_label} points-per-minute budget reached "
                        f"({points_cap} points/min). Pacing for {wait:.1f}s.")
             time.sleep(min(wait, 10))
 
         self.concurrent.acquire()
-        self.hourly.add()
+        if not graphql:
+            self.hourly.add()
         points_window.add(points)
         if is_content:
             self.content_minute.add()
@@ -351,9 +353,9 @@ class _VeracodeRateLimiter:
         self._last_warn_ts: float = 0.0
 
     def _warn(self, msg: str) -> None:
-        now = time.time()
+        now = time.monotonic()
         with self._warn_lock:
-            if now - self._last_warn_ts < 10:
+            if self._last_warn_ts and now - self._last_warn_ts < 10:
                 return
             self._last_warn_ts = now
         tprint(msg)
@@ -363,7 +365,7 @@ class _VeracodeRateLimiter:
             if self.minute.count() < self.minute_cap:
                 break
             oldest = self.minute.oldest_in_window()
-            wait = max((oldest + 60) - time.time(), 1.0) if oldest else 2.0
+            wait = max((oldest + 60) - time.monotonic(), 1.0) if oldest is not None else 2.0
             self._warn(f"  [RATE LIMIT] Veracode minute budget reached "
                        f"({self.minute_cap}/min). Pacing for {wait:.1f}s.")
             time.sleep(min(wait, 10))
@@ -425,19 +427,6 @@ class OrgBuffer:
         finally:
             self._lines.clear()
 
-    def flush_then_clear(self, progress: "ProgressDisplay", slot_id: int) -> None:
-        if self.flush_on_add:
-            return
-        pct = (self.org_idx / self.total_orgs * 100) if self.total_orgs else 100.0
-        header = f"\n[{self.org_idx}/{self.total_orgs} ({pct:.1f}%)] {self.org}"
-        block = "\n".join([header] + self._lines) if self._lines else header
-        try:
-            with _print_lock:
-                print(block, flush=True)
-        finally:
-            self._lines.clear()
-            progress.clear_slot(slot_id)
-
 
 # ---------------------------------------------------------------------------
 # Live progress display for parallel mode
@@ -452,9 +441,6 @@ class ProgressDisplay:
             return
         pct = (idx / total * 100) if total else 100.0
         tprint(f"  --> [{idx}/{total} ({pct:.1f}%)] starting: {org}")
-
-    def clear_slot(self, slot_id: int) -> None:
-        pass
 
     def stop(self) -> None:
         pass
@@ -508,11 +494,10 @@ class RunStats:
     orgs_raised: int = 0      # orgs whose processing raised an unhandled exception
 
 
-# Counters that mean "a step was attempted and failed". Any of them > 0 makes
-# the run exit with EXIT_FAILURES.
+# Step failure counters; any > 0 (or orgs_failed > 0) exits with EXIT_FAILURES.
 _FAILURE_COUNTERS: tuple[str, ...] = (
     "secrets_fail", "yml_failed", "teams_failed", "teams_create_failed_on_platform",
-    "teams_link_failed", "default_branch_failed", "reimports_failed", "orgs_failed", "orgs_raised",
+    "teams_link_failed", "default_branch_failed", "reimports_failed", "orgs_raised",
 )
 EXIT_OK = 0
 EXIT_FAILURES = 3
@@ -521,8 +506,8 @@ EXIT_INTERRUPTED = 130
 
 def run_failure_count(stats: RunStats, import_requested: bool) -> int:
     """Failed steps/orgs in this run. A missing repo is only a failure when --import-repo was asked to fix it."""
-    total = sum(getattr(stats, name) for name in _FAILURE_COUNTERS)
-    return total + (stats.repo_fail if import_requested else 0)
+    step_total = sum(getattr(stats, name) for name in _FAILURE_COUNTERS) + (stats.repo_fail if import_requested else 0)
+    return max(step_total, stats.orgs_failed)
 
 
 # ---------------------------------------------------------------------------
@@ -614,23 +599,27 @@ class GitHubAppAuth:
             return token
 
     # -- HTTP -------------------------------------------------------------- #
-    def _call(self, method: str, path: str, bearer: str | None, ok404: bool = False):
+    def _call(self, method: str, path: str, bearer: str | Callable[[], str] | None, ok404: bool = False):
         url = path if path.startswith(("https://", "http://")) else self.api_base + path
         if not url.startswith(self.api_base + "/"):
             raise AppAuthError(f"refusing to send credentials outside {self.api_base}")
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": self.user_agent,
-        }
-        if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
         for attempt in range(4):
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": self.user_agent,
+            }
+            tok = bearer() if callable(bearer) else bearer
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
             req = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method, headers=headers)
             try:
                 with self._opener.open(req, timeout=self.TIMEOUT) as resp:
                     raw = resp.read()
-                    return (json.loads(raw) if raw else None), resp.headers
+                    try:
+                        return (json.loads(raw) if raw else None), resp.headers
+                    except ValueError as e:
+                        raise AppAuthError(f"{method} {path}: invalid JSON response: {e}") from None
             except urllib.error.HTTPError as e:
                 status, hdrs, raw = e.code, e.headers, e.read()
             except (OSError, http.client.HTTPException) as e:
@@ -640,10 +629,10 @@ class GitHubAppAuth:
                 continue
             if status == 404 and ok404:
                 return None, hdrs
-            retry_after = (hdrs.get("Retry-After") or "").strip()
-            limited = status == 429 or (status == 403 and (retry_after or hdrs.get("X-RateLimit-Remaining") == "0"))
+            retry_after = parse_retry_after(hdrs, default=0)
+            limited = status == 429 or (status == 403 and (retry_after > 0 or hdrs.get("X-RateLimit-Remaining") == "0"))
             if attempt < 3 and (status >= 500 or limited):
-                wait = int(retry_after) if retry_after.isdigit() else 2**attempt
+                wait = retry_after if retry_after > 0 else 2**attempt
                 if hdrs.get("X-RateLimit-Remaining") == "0" and (hdrs.get("X-RateLimit-Reset") or "").isdigit():
                     wait = int(hdrs["X-RateLimit-Reset"]) - int(time.time()) + 1
                 time.sleep(min(max(wait, 1), 300))
@@ -662,21 +651,25 @@ class GitHubAppAuth:
     # -- App / installations ----------------------------------------------- #
     def app(self) -> dict:
         """GET /app: validates the App ID and key; slug and html_url for messages."""
-        if not self._app:
-            try:
-                self._app = self._call("GET", "/app", self.jwt())[0] or {}
-            except AppAuthError as e:
-                if "HTTP 401" in str(e) or "HTTP 404" in str(e):  # GitHub: "Integration not found"
-                    raise AppAuthError(f"{e} (check GITHUB_APP_ID matches the private key, and the clock)") from None
-                raise
-        return self._app
+        with self._lock:
+            if self._app:
+                return self._app
+        try:
+            info = self._call("GET", "/app", self.jwt)[0] or {}
+        except AppAuthError as e:
+            if "HTTP 401" in str(e) or "HTTP 404" in str(e):  # GitHub: "Integration not found"
+                raise AppAuthError(f"{e} (check GITHUB_APP_ID matches the private key, and the clock)") from None
+            raise
+        with self._lock:
+            self._app = info
+            return self._app
 
     def installation_id(self, org: str) -> int:
         key = org.lower()
         if key in self._not_installed:
             raise AppNotInstalledError(self._not_installed[key])
         if key not in self._installation_ids:
-            data, _ = self._call("GET", f"/orgs/{urllib.parse.quote(org)}/installation", self.jwt(), ok404=True)
+            data, _ = self._call("GET", f"/orgs/{urllib.parse.quote(org)}/installation", self.jwt, ok404=True)
             if not data or not data.get("id"):
                 self.app()  # a wrong App ID also 404s here: report that, not "not installed"
                 self._not_installed[key] = (
@@ -692,14 +685,22 @@ class GitHubAppAuth:
 
     def installed_orgs(self) -> list:
         """Logins of every org the App is installed on (not suspended), for 'all orgs' runs."""
-        orgs, url = [], "/app/installations?per_page=100"
-        while url:
-            data, hdrs = self._call("GET", url, self.jwt())
+        orgs: list[str] = []
+        seen: set[str] = set()
+        url = "/app/installations?per_page=100"
+        for _ in range(_VERACODE_MAX_PAGES):
+            if not url:
+                break
+            data, hdrs = self._call("GET", url, self.jwt)
             for inst in data or []:
                 account = inst.get("account") or {}
-                if inst.get("target_type") == "Organization" and not inst.get("suspended_at") and account.get("login"):
-                    orgs.append(account["login"])
-                    self._installation_ids[account["login"].lower()] = int(inst["id"])
+                login = account.get("login")
+                if inst.get("target_type") == "Organization" and not inst.get("suspended_at") and login:
+                    key = login.lower()
+                    self._installation_ids[key] = int(inst["id"])
+                    if key not in seen:
+                        seen.add(key)
+                        orgs.append(login)
             m = re.search(r'<([^>]+)>;\s*rel="next"', hdrs.get("Link") or "")
             url = m.group(1) if m else ""
         return orgs
@@ -729,7 +730,7 @@ class GitHubAppAuth:
             for attempt in (0, 1):
                 inst = self.installation_id(org)
                 try:
-                    data, _ = self._call("POST", f"/app/installations/{inst}/access_tokens", self.jwt())
+                    data, _ = self._call("POST", f"/app/installations/{inst}/access_tokens", self.jwt)
                     break
                 except AppAuthError as e:
                     if attempt == 0 and "HTTP 404" in str(e):  # uninstalled and maybe reinstalled since lookup
@@ -749,7 +750,9 @@ class GitHubAppAuth:
 
     def invalidate(self, org: str) -> None:
         """Drop the cached token after a 401 so the next call mints a new one."""
-        self._tokens.pop(org.lower(), None)
+        key = org.lower()
+        with self._org_lock(key):
+            self._tokens.pop(key, None)
 
     def bot_identity(self, token: str | None = None) -> tuple:
         """(login, noreply email) of the App's bot user, for commit authorship.
@@ -828,6 +831,7 @@ class RunContext:
     completed_orgs: list[str] = field(default_factory=list)
     failed_orgs: list[str] = field(default_factory=list)
     checkpoint_meta: dict[str, Any] = field(default_factory=dict)
+    stop_event: threading.Event = field(default_factory=threading.Event)
 
     def token_for(self, org: str) -> str:
         """The PAT, or org's installation token (cached; re-minted before its 1h expiry).
@@ -909,16 +913,20 @@ def check_rate_limit(response: requests.Response) -> None:
         reset_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(reset_time))
         tprint(f"  [INFO] Primary rate limit: {remaining} requests remaining (resets at {reset_dt})")
 
+    # 403/429 waits are handled once by _retry_request/_rate_limit_wait.
+    if response.status_code in (403, 429):
+        return
+
     # Backstop: loop and re-check against x-ratelimit-reset rather than
     # proceeding after one truncated sleep. Total wait is bounded so a bogus
     # reset header cannot wedge the process.
     if remaining < 50:
-        deadline = time.time() + _MAX_RATE_LIMIT_TOTAL_WAIT
+        deadline = time.monotonic() + _MAX_RATE_LIMIT_TOTAL_WAIT
         while True:
             until_reset = reset_time - int(time.time())
             if until_reset <= 0:
                 break
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 tprint(f"  [RATE LIMIT] x-ratelimit-reset is still {until_reset}s out after waiting "
                        f"{_MAX_RATE_LIMIT_TOTAL_WAIT}s; treating it as unreliable and continuing.")
                 break
@@ -1074,7 +1082,7 @@ def _retry_request(
                     continue
                 return r
             if r.status_code >= 500:
-                if attempt < max_retries - 1:
+                if idempotent and attempt < max_retries - 1:
                     wait = _fault_backoff(attempt)
                     tprint(f"  [{label}] {r.status_code}, waiting {wait:.0f}s (retry {attempt + 1}/{max_retries})...")
                     time.sleep(wait)
@@ -1133,15 +1141,22 @@ def request(
     values, not REST primary).
     """
     def make() -> requests.Response:
-        _rate_limiter.acquire(method, graphql=graphql)
-        headers = gh_headers(token.fresh() if isinstance(token, AppToken) else token)
-        try:
-            r = _session().request(method, url, headers=headers, timeout=45, **kwargs)
-        finally:
-            _rate_limiter.release()
-        if not graphql:
-            check_rate_limit(r)
-        return r
+        refreshed = False
+        while True:
+            _rate_limiter.acquire(method, graphql=graphql)
+            headers = gh_headers(token.fresh() if isinstance(token, AppToken) else token)
+            try:
+                r = _session().request(method, url, headers=headers, timeout=45, **kwargs)
+            finally:
+                _rate_limiter.release()
+            # Re-mint an expired/revoked App installation token once on 401.
+            if r.status_code == 401 and isinstance(token, AppToken) and not refreshed:
+                token.app.invalidate(token.org)
+                refreshed = True
+                continue
+            if not graphql:
+                check_rate_limit(r)
+            return r
     # GraphQL POSTs here are read queries; any other POST creates something.
     return _retry_request(make, "GITHUB", max_retries,
                           idempotent=graphql or method.upper() != "POST")
@@ -1293,9 +1308,22 @@ def finalize_report(report_path: Path) -> None:
 # resumed run only uses a checkpoint written with the same mode and actions
 # (so a dry run never marks orgs as done for --apply) and retries failed orgs.
 CHECKPOINT_VERSION = 2
-_FAILED_ACTION_PREFIXES = ("error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml")
-_STATUS_KEYS = frozenset({"action", "status", "teams_action", "veracode_yml_action", "reimport_action",
-                          "default_branch_action"})
+_FAILED_ACTION_PREFIXES = (
+    "error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml", "read_failed",
+)
+_FAILED_EXACT_VALUES = frozenset({
+    "workspace_not_found",
+    "team_not_found",
+    "no_workflow_files_found",
+    "git_not_available",
+    "reimport_main_not_visible",
+    "repo_created_manual_import_required",
+    "repo_created_import_incomplete",
+})
+_STATUS_KEYS = frozenset({
+    "action", "status", "teams_action", "veracode_yml_action", "veracode_yml_injected",
+    "reimport_action", "default_branch_action",
+})
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1319,10 +1347,17 @@ def entry_failed(entry: dict[str, Any]) -> bool:
         if isinstance(node, dict):
             if node.get("error"):
                 return True
-            return any(walk(v, "files_item" if key == "files" else k)
-                       for k, v in node.items() if k != "actions_allowlist")
+            if key == "results":
+                return any(
+                    isinstance(v, str) and (v == "failed" or v.startswith("error"))
+                    for v in node.values()
+                )
+            return any(
+                walk(v, "files_item" if key in ("files", "teams_files") else k)
+                for k, v in node.items() if k != "actions_allowlist"
+            )
         if isinstance(node, str) and (key in _STATUS_KEYS or key == "files_item"):
-            return node.startswith(_FAILED_ACTION_PREFIXES)
+            return node.startswith(_FAILED_ACTION_PREFIXES) or node in _FAILED_EXACT_VALUES
         return False
     return walk(entry, None)
 
@@ -1341,6 +1376,9 @@ def load_checkpoint(path: Path, meta: dict[str, Any]) -> tuple[list[str], list[s
     except (OSError, ValueError) as exc:
         print(f"[WARNING] Failed to load checkpoint ({exc}) - starting from the beginning.\n")
         return None
+    if not isinstance(data, dict):
+        print("[WARNING] Corrupt checkpoint.json (expected JSON object) - starting from the beginning.\n")
+        return None
     theirs = {k: data.get(k) for k in ("version", "mode", "actions")}
     if theirs != meta:
         print(f"[RESUME] Ignoring checkpoint.json: it was written by a {theirs.get('mode') or 'older'} run "
@@ -1348,7 +1386,8 @@ def load_checkpoint(path: Path, meta: dict[str, Any]) -> tuple[list[str], list[s
               f"actions {meta['actions'] or '(none)'}. Starting from the beginning.\n")
         return None
     completed = [o for o in data.get("completed", []) if isinstance(o, str)]
-    failed = [o for o in data.get("failed", []) if isinstance(o, str) and o not in completed]
+    completed_set = set(completed)
+    failed = [o for o in data.get("failed", []) if isinstance(o, str) and o not in completed_set]
     return completed, failed
 
 
@@ -1401,14 +1440,19 @@ def check_git_available() -> bool:
         return False
 
 
+def _git_clone_env() -> dict[str, str]:
+    """Non-interactive git env for cloning without terminal prompts."""
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+
 def git_clone_bare(source_url: str) -> tuple[bool, str, str | None]:
     temp_dir: str | None = None
     try:
         temp_dir = tempfile.mkdtemp(prefix="veracode-clone-")
         bare_repo = os.path.join(temp_dir, "repo.git")
         result = subprocess.run(
-            ["git", "clone", "--bare", source_url, bare_repo],
-            capture_output=True, text=True, timeout=_GIT_SUBPROCESS_TIMEOUT,
+            ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", source_url, bare_repo],
+            capture_output=True, text=True, env=_git_clone_env(), timeout=_GIT_SUBPROCESS_TIMEOUT,
         )
         if result.returncode != 0:
             return False, f"Clone failed: {result.stderr}", None
@@ -1424,23 +1468,35 @@ def git_clone_bare(source_url: str) -> tuple[bool, str, str | None]:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def _git_push_env(host: str, token: str) -> dict[str, str]:
-    """Git env that authenticates to one host with a header passed through
-    GIT_CONFIG_* variables, so the token never appears in argv (visible in the
-    process list), in the remote URL, or in any credential helper/cache. An
-    empty value first resets any inherited extraheader for the host."""
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+_GIT_TRACE_ENV_VARS = (
+    "GIT_CURL_VERBOSE", "GIT_TRACE_CURL", "GIT_TRACE", "GIT_TRACE_PACKET",
+    "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+)
+
+
+def _git_push_env(host: str, token: str, scheme: str = "https") -> dict[str, str]:
+    """Auth via GIT_CONFIG_* (Git >= 2.31) so the token stays out of argv/URLs; strips trace vars."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_TRACE_ENV_VARS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
     basic = b64encode(f"x-access-token:{token}".encode()).decode()
     settings = [
         ("core.hooksPath", os.devnull),
-        (f"http.https://{host}/.extraheader", ""),
-        (f"http.https://{host}/.extraheader", f"Authorization: Basic {basic}"),
+        (f"http.{scheme}://{host}/.extraheader", ""),
+        (f"http.{scheme}://{host}/.extraheader", f"Authorization: Basic {basic}"),
     ]
-    n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        n = 0
     for i, (key, value) in enumerate(settings, n):
         env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
     env["GIT_CONFIG_COUNT"] = str(n + len(settings))
     return env
+
+
+def _redact_git_secrets(text: str, token: str) -> str:
+    basic = b64encode(f"x-access-token:{token}".encode()).decode()
+    return text.replace(token, "***").replace(basic, "***")
 
 
 def git_mirror_import(
@@ -1463,6 +1519,7 @@ def git_mirror_import(
     a push to a URL does not modify the local repo, so no per-org copy is needed.
     """
     temp_dir: str | None = None
+    active_token = token
     try:
         if cached_clone_dir:
             bare_repo = os.path.join(cached_clone_dir, "repo.git")
@@ -1470,14 +1527,19 @@ def git_mirror_import(
             temp_dir = tempfile.mkdtemp(prefix="veracode-import-")
             bare_repo = os.path.join(temp_dir, "repo.git")
             clone_result = subprocess.run(
-                ["git", "clone", "--bare", source_url, bare_repo],
-                capture_output=True, text=True, timeout=_GIT_SUBPROCESS_TIMEOUT,
+                ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", source_url, bare_repo],
+                capture_output=True, text=True, env=_git_clone_env(), timeout=_GIT_SUBPROCESS_TIMEOUT,
             )
             if clone_result.returncode != 0:
                 return False, f"Clone failed: {clone_result.stderr}"
 
-        host = web_base.rstrip("/").removeprefix("https://").removeprefix("http://")
-        target_url = f"https://{host}/{target_org}/{target_repo}.git"
+        active_token = token.fresh() if isinstance(token, AppToken) else token
+        base = web_base.rstrip("/")
+        if base.startswith("http://"):
+            scheme, host = "http", base.removeprefix("http://")
+        else:
+            scheme, host = "https", base.removeprefix("https://")
+        target_url = f"{scheme}://{host}/{target_org}/{target_repo}.git"
 
         push_args = ["--mirror", target_url] if mirror else [target_url, "refs/heads/main:refs/heads/main"]
         push_result = subprocess.run(
@@ -1486,11 +1548,11 @@ def git_mirror_import(
                 "-c", "credential.helper=",
                 "push", *push_args,
             ],
-            capture_output=True, text=True, env=_git_push_env(host, token),
+            capture_output=True, text=True, env=_git_push_env(host, active_token, scheme=scheme),
             timeout=_GIT_SUBPROCESS_TIMEOUT,
         )
         if push_result.returncode != 0:
-            safe_stderr = push_result.stderr.replace(token, "***")
+            safe_stderr = _redact_git_secrets(push_result.stderr, active_token)
             if not mirror and "rejected" in safe_stderr.lower():
                 return False, ("Push rejected: 'main' has diverged from upstream; not forcing "
                                f"(re-import manually if intended): {safe_stderr}")
@@ -1502,7 +1564,7 @@ def git_mirror_import(
         stage = "Push" if "push" in (exc.cmd or []) else "Clone"
         return False, f"{stage} timed out after {_GIT_SUBPROCESS_TIMEOUT}s"
     except Exception as exc:
-        return False, str(exc).replace(token, "***")
+        return False, _redact_git_secrets(str(exc), active_token)
     finally:
         if temp_dir and os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1595,6 +1657,9 @@ def create_veracode_workspace(
         else:
             if r.status_code in (409, 422):
                 log(f"  [INFO] Workspace '{org_name}' already exists ({r.status_code}) - looking it up")
+            elif r.status_code in (502, 504):
+                log(f"  [INFO] Workspace create for '{org_name}' returned {r.status_code} - "
+                    f"checking whether it was created")
             elif r.status_code not in (200, 201):
                 log(f"  [ERROR] Failed to create workspace: {r.status_code} - {r.text[:200]}")
                 return None
@@ -1643,6 +1708,9 @@ def create_veracode_agent_token(
         for agent in existing_agents:
             if agent.get("name") == agent_name:
                 agent_id = agent.get("id")
+                if not agent_id:
+                    log(f"  [WARNING] Agent '{agent_name}' matched but has no id in response - skipping")
+                    continue
                 regen = veracode_request(
                     "POST",
                     f"/srcclr/v3/workspaces/{workspace_id}/agents/{agent_id}/token:regenerate",
@@ -1762,6 +1830,9 @@ def create_veracode_team(
             log(f"  [WARNING] Team POST succeeded but no team_id in response: {str(body)[:200]}")
         elif r.status_code == 409:
             log(f"  [INFO] Team '{team_name}' already exists (409 conflict)")
+        elif r.status_code in (502, 504):
+            log(f"  [INFO] Team create for '{team_name}' returned {r.status_code} - "
+                f"checking whether it was created")
         else:
             log(f"  [ERROR] Failed to create team '{team_name}': {r.status_code} - {r.text[:200]}")
             return None
@@ -1860,26 +1931,26 @@ def _find_sca_team_id(
     time to appear here, hence the optional retries.
     """
     for attempt in range(1, attempts + 1):
-        page = 0
-        while True:
+        for page in range(_VERACODE_MAX_PAGES):
             r = veracode_request(
                 "GET", "/srcclr/v3/teams", api_id, api_key,
                 params={"name": team_name, "size": 100, "page": page},
             )
             if r.status_code in (401, 403):
-                log(f"  [ERROR] SCA teams lookup denied ({r.status_code}) - check Veracode credentials/roles")
-                return None
+                msg = f"SCA teams lookup denied ({r.status_code}) - check Veracode credentials/roles"
+                log(f"  [ERROR] {msg}")
+                raise VeracodeLookupError(msg)
             if r.status_code != 200:
-                log(f"  [ERROR] SCA teams lookup failed: {r.status_code} - {r.text[:200]}")
-                return None
+                msg = f"SCA teams lookup failed: {r.status_code} - {(r.text or '')[:200]}"
+                log(f"  [ERROR] {msg}")
+                raise VeracodeLookupError(msg)
             body = r.json()
             for team in _sca_embedded_items(body, "teams"):
                 if team.get("name") == team_name and team.get("id") not in (None, ""):
                     return str(team["id"])
             page_meta = body.get("page", {}) if isinstance(body, dict) else {}
-            if page >= page_meta.get("total_pages", 1) - 1:
+            if page >= (page_meta.get("total_pages") or 1) - 1:
                 break
-            page += 1
         if attempt < attempts:
             log(f"  [INFO] Team '{team_name}' not visible in SCA yet - retrying in {wait_seconds}s "
                 f"({attempt}/{attempts - 1})")
@@ -1935,10 +2006,13 @@ def ensure_team_linked_to_workspace(
         if not workspace_id:
             return False, "workspace_not_found"
     if not team_id:
-        team_id = _find_sca_team_id(
-            team_name, api_id, api_key, log,
-            attempts=4 if wait_for_team else 1,
-        )
+        try:
+            team_id = _find_sca_team_id(
+                team_name, api_id, api_key, log,
+                attempts=4 if wait_for_team else 1,
+            )
+        except VeracodeLookupError:
+            return False, "error"
         if not team_id:
             return False, "team_not_found"
     if _workspace_has_team(workspace_id, team_id, api_id, api_key, log):
@@ -1979,29 +2053,6 @@ def encrypt_secret(public_key: str, secret_value: str) -> str:
     sealed_box = nacl_public.SealedBox(pk)
     encrypted = sealed_box.encrypt(secret_value.encode("utf-8"))
     return b64encode(encrypted).decode("utf-8")
-
-
-def secret_exists(
-    api_base: str,
-    org: str,
-    token: str,
-    secret_name: str,
-    log: Callable[[str], None] = tprint,
-) -> bool:
-    try:
-        r = request("GET", f"{api_base}/orgs/{org}/actions/secrets/{secret_name}", token)
-        if r.status_code == 200:
-            return True
-        if r.status_code == 404:
-            return False
-        if r.status_code == 403:
-            log(f"  [{org}] Cannot check secret {secret_name}: token lacks admin:org scope")
-            return False
-        log(f"  [{org}] Unexpected response checking {secret_name}: {r.status_code}")
-        return False
-    except Exception as exc:
-        log(f"  [{org}] Error checking secret {secret_name}: {exc}")
-        return False
 
 
 def check_veracode_secrets_status(api_base: str, org: str, github_token: str) -> dict[str, str]:
@@ -2092,7 +2143,7 @@ def set_veracode_secrets(
             # 201/204 is GitHub's confirmation; no extra verification GET needed.
             ok = r.status_code in (201, 204)
             if not ok:
-                log(f"    [ERROR] Secret {secret_name} PUT failed: {r.status_code}")
+                log(f"    [ERROR] Secret {secret_name} PUT failed: {r.status_code} {(r.text or '')[:200]}")
         except Exception as exc:
             log(f"    [ERROR] Exception setting secret {secret_name}: {exc}")
             ok = False
@@ -2207,6 +2258,7 @@ class RepoHealthResult:
     veracode_yml_present: bool = False
     veracode_yml_action: str = "not_checked"
     teams_action: str = "not_checked"
+    teams_files: dict[str, str] = field(default_factory=dict)
     reimport_action: str = "not_needed"
     needs_remediation: bool = False
 
@@ -2345,6 +2397,7 @@ def check_repo_health(
                 update_existing=True,
                 log=log,
                 include_iac_rbac=include_iac_rbac,
+                file_actions=result.teams_files,
             )
             result.teams_action = teams_msg
             if not teams_ok and teams_msg not in ("no_workflow_files_found", "teams_already_current"):
@@ -2465,6 +2518,7 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
                 with_idx = j
                 break
         if with_idx is None:
+            i = step_end
             continue
         found = True
         body_end = _block_end(lines, with_idx, key_col)
@@ -2477,9 +2531,9 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
         if teams_idx is None:
             lines.insert(with_idx + 1, " " * p_indent + "teams: " + _yaml_dq(teams_value) + eol)
             changed = True
-            i = body_end + 1
+            i = step_end + 1
             continue
-        i = body_end
+        i = step_end
         tm = _TEAMS_KEY_RE.match(lines[teams_idx].rstrip(_EOL_CHARS))
         assert tm is not None
         val_end = _block_end(lines, teams_idx, p_indent)
@@ -2511,7 +2565,7 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
         line_eol = _CRLF if lines[teams_idx].endswith(_CRLF) else eol
         lines[teams_idx:val_end] = [tm.group("prefix") + " " + _yaml_dq(teams_value) + comment + line_eol]
         changed = True
-        i = teams_idx + 1
+        i = step_end + 1 - (val_end - teams_idx)
     if changed:
         return "".join(lines), True, "teams_updated"
     if unrecognized:
@@ -2639,12 +2693,12 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           # Same encoding as the action (JavaScript encodeURIComponent).
           urlencode() {
             local LC_ALL=C
-            local s="$1" out="" c i
+            local s="$1" out="" c hex i
             for (( i = 0; i < ${#s}; i++ )); do
               c="${s:i:1}"
               case "$c" in
                 [A-Za-z0-9_.~*\'\(\)!-]) out="$out$c" ;;
-                *) printf -v c '%%%02X' "'$c"; out="$out$c" ;;
+                *) printf -v hex '%02X' "'$c"; out="$out%${hex: -2}" ;;
               esac
             done
             printf '%s' "$out"
@@ -2678,8 +2732,12 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
 
           # --- Install the Veracode CLI (same source as the action) -------------------
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
-            powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"
             CLI="$(native_path "${APPDATA:-}")/veracode/veracode.exe"
+            rm -f "$CLI"
+            if ! powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"; then
+              echo "::error::Veracode CLI Windows installation failed."
+              exit 1
+            fi
           else
             CLI_DIR="$BASE_DIR/veracode-cli"
             rm -rf "$CLI_DIR"
@@ -2931,7 +2989,10 @@ def _update_iac_teams_value(content: str, teams_value: str, update_existing: boo
         if current and not update_existing:
             return m.group(0)
         changed = True
-        return m.group("prefix") + _yaml_dq(desired) + comment
+        prefix = m.group("prefix")
+        if not prefix.endswith((" ", "\t")):
+            prefix += " "
+        return prefix + _yaml_dq(desired) + comment
 
     return _IAC_TEAMS_LINE_RE.sub(replacer, content, count=1), changed
 
@@ -2989,6 +3050,7 @@ def inject_teams_into_workflows(
     if include_iac_rbac:
         workflow_files.append(IAC_WORKFLOW_PATH)
     modified_count = 0
+    failed_count = 0
     files_checked = 0
 
     def record(path: str, action: str) -> None:
@@ -2999,8 +3061,13 @@ def inject_teams_into_workflows(
         file_name = workflow_path.split("/")[-1]
         url = f"{api_base}/repos/{org}/{repo}/contents/{workflow_path}"
         r = request("GET", url, token, params={"ref": "main"})
-        if r.status_code != 200:
+        if r.status_code == 404:
             record(workflow_path, "not_found")
+            continue
+        if r.status_code != 200:
+            failed_count += 1
+            record(workflow_path, f"get_failed:{r.status_code}")
+            log(f"  [{org}] Failed to fetch {workflow_path} on main: HTTP {r.status_code}")
             continue
 
         files_checked += 1
@@ -3017,6 +3084,7 @@ def inject_teams_into_workflows(
                     log(f"  [{org}] {file_name}: veracode/container_iac_secrets_scanning step not found - "
                         f"IaC RBAC not applied, manual review needed.")
                 elif action == "invalid_yaml":
+                    failed_count += 1
                     log(f"  [{org}] {file_name}: edit would not produce valid YAML (or would change "
                         f"other keys) - not written, manual review needed.")
                 elif action == "unrecognized_teams_value":
@@ -3026,6 +3094,7 @@ def inject_teams_into_workflows(
                 continue
 
         except Exception as exc:
+            failed_count += 1
             log(f"  [{org}] Regex injection error for {workflow_path}: {exc}")
             record(workflow_path, f"error:{exc}")
             continue
@@ -3053,8 +3122,11 @@ def inject_teams_into_workflows(
                     workflow_path, fresh_content, teams_value, update_existing,
                 )
                 if not fresh_changed:
+                    if fresh_action == "invalid_yaml":
+                        failed_count += 1
                     record(workflow_path, fresh_action)
                     continue
+                action = fresh_action
                 payload["sha"] = fresh_sha
                 payload["content"] = b64encode(fresh_new.encode("utf-8")).decode("utf-8")
                 r = request("PUT", url, token, json=payload)
@@ -3066,17 +3138,24 @@ def inject_teams_into_workflows(
                 log(f"  [{org}] {file_name}: converted to Veracode CLI with RBAC "
                     f"(teams: {normalize_teams_for_cli(teams_value) or 'none'})")
         elif r.status_code == 409:
+            failed_count += 1
             record(workflow_path, "failed:409")
             log(f"  [{org}] {workflow_path} on main: 409 conflict after retry. "
                 f"Likely a branch protection rule requires PRs - manual fix needed.")
         elif r.status_code == 422 and "protected branch" in r.text.lower():
+            failed_count += 1
             record(workflow_path, "failed:protected_branch")
             log(f"  [{org}] {workflow_path} on main: protected branch - direct push rejected. "
                 f"Manual fix or PR required.")
         else:
+            failed_count += 1
             record(workflow_path, f"failed:{r.status_code}")
             log(f"  [{org}] Failed to update {workflow_path} on main: {r.status_code} {r.text[:200]}")
 
+    if failed_count > 0:
+        if modified_count > 0:
+            return False, f"failed_{failed_count}_files_updated_{modified_count}"
+        return False, f"failed_{failed_count}_files"
     if modified_count > 0:
         return True, f"teams_updated_{modified_count}_files"
     if files_checked == 0:
@@ -3501,14 +3580,47 @@ def list_orgs_graphql(
     return all_orgs or None
 
 
+_ORG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+
+
+def _read_orgs_file(orgs_file: str) -> list[str]:
+    """Read, validate, and deduplicate org logins from a file (one per line)."""
+    try:
+        with open(orgs_file, encoding="utf-8-sig") as f:
+            raw = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+    except OSError as exc:
+        raise OrgDiscoveryError(f"Could not read orgs file '{orgs_file}': {exc}") from exc
+    if not raw:
+        raise OrgDiscoveryError(f"Orgs file '{orgs_file}' contains no valid org names")
+
+    orgs: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
+    dupes = 0
+    for name in raw:
+        if not _ORG_NAME_RE.match(name) or ".." in name:
+            invalid.append(name)
+            continue
+        if name in seen:
+            dupes += 1
+            continue
+        seen.add(name)
+        orgs.append(name)
+    if invalid:
+        sample = ", ".join(repr(x) for x in invalid[:5])
+        raise OrgDiscoveryError(
+            f"Orgs file '{orgs_file}' contains {len(invalid)} invalid org name(s): {sample}"
+        )
+    if dupes:
+        tprint(f"  [WARNING] Removed {dupes} duplicate org(s) from {orgs_file}")
+    return orgs
+
+
 def list_orgs_for_app(app: GitHubAppAuth, orgs_file: str | None) -> list[str]:
     """GitHub App mode: the orgs in orgs_file, else every org the App is installed on."""
     if orgs_file:
         print(f"Reading orgs from file: {orgs_file}")
-        with open(orgs_file, encoding="utf-8") as f:
-            orgs = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
-        if not orgs:
-            raise OrgDiscoveryError(f"File '{orgs_file}' contains no valid org names")
+        orgs = _read_orgs_file(orgs_file)
         print(f"[OK] Found {len(orgs)} orgs from file")
         return orgs
     print("Discovering orgs via /app/installations (every org the GitHub App is installed on)")
@@ -3540,25 +3652,19 @@ def list_orgs(api_base: str, token: str, enterprise: str | None, orgs_file: str 
                 "Retry without --enterprise to see accessible orgs: python script.py --dry-run",
             ]:
                 print(f"  {line}", file=sys.stderr)
-            raise RuntimeError(f"Enterprise '{enterprise}' returned no organizations")
-        except RuntimeError:
+            raise OrgDiscoveryError(f"Enterprise '{enterprise}' returned no organizations")
+        except OrgDiscoveryError:
             raise
         except requests.exceptions.RequestException as exc:
-            raise RuntimeError(f"Network/API error accessing enterprise: {exc}")
+            raise OrgDiscoveryError(f"Network/API error accessing enterprise: {exc}") from exc
         except Exception as exc:
-            raise RuntimeError(f"Enterprise API failed: {exc}")
+            raise OrgDiscoveryError(f"Enterprise API failed: {exc}") from exc
 
     if orgs_file:
         print(f"Reading orgs from file: {orgs_file}")
-        try:
-            with open(orgs_file, encoding="utf-8") as f:
-                orgs = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
-            if orgs:
-                print(f"[OK] Found {len(orgs)} orgs from file")
-                return orgs
-            errors.append(f"File '{orgs_file}' contains no valid org names")
-        except Exception as exc:
-            errors.append(f"File read failed: {exc}")
+        orgs = _read_orgs_file(orgs_file)
+        print(f"[OK] Found {len(orgs)} orgs from file")
+        return orgs
 
     try:
         print("Discovering orgs via /user/orgs (all orgs the token user belongs to)")
@@ -3582,7 +3688,7 @@ def list_orgs(api_base: str, token: str, enterprise: str | None, orgs_file: str 
     print("  - Verify token has 'read:org' scope", file=sys.stderr)
     print("  - Provide --enterprise <slug> if using GHEC", file=sys.stderr)
     print("  - Provide --orgs-file <path> with one org per line", file=sys.stderr)
-    raise RuntimeError("Unable to determine org list. See errors above.")
+    raise OrgDiscoveryError("Unable to determine org list. See errors above.")
 
 
 # ---------------------------------------------------------------------------
@@ -3650,17 +3756,17 @@ def wait_for_main_branch(
     """Poll for 'main' after import. Interval doubles to _MAX_BRANCH_POLL_INTERVAL:
     a flat 10s poll costs up to 90 requests per slow org, backoff costs ~17.
     """
-    start = time.time()
+    start = time.monotonic()
     deadline = start + timeout
     interval = float(poll_interval)
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         if check_main_branch_exists(api_base, org, repo, token):
             return True
-        remaining = deadline - time.time()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         sleep = min(interval, remaining)
-        log(f"  [{org}] Waiting for main branch... ({int(time.time() - start)}s elapsed, "
+        log(f"  [{org}] Waiting for main branch... ({int(time.monotonic() - start)}s elapsed, "
             f"up to {int(remaining)}s remaining)")
         time.sleep(sleep)
         interval = min(interval * 2, float(_MAX_BRANCH_POLL_INTERVAL))
@@ -3690,7 +3796,13 @@ def ensure_veracode_repo_imported(
             log(f"  [{org}] Warning: could not set default branch to main ({db_action})")
 
         default_yml_url = f"{api_base}/repos/{org}/{INTEGRATION_REPO_NAME}/contents/default-veracode.yml"
-        if request("GET", default_yml_url, token).status_code == 200:
+        r_default = request("GET", default_yml_url, token, params={"ref": "main"})
+        if r_default.status_code == 200:
+            return
+        if r_default.status_code != 404:
+            details["veracode_yml_injected"] = f"get_failed:{r_default.status_code}"
+            log(f"  [{org}] Warning: could not check default-veracode.yml on 'main' "
+                f"(HTTP {r_default.status_code}) - skipping onboarding veracode.yml injection")
             return
         _, yml_action = inject_veracode_yml(api_base, org, INTEGRATION_REPO_NAME, token, onboarding_yml_content, log)
         details["veracode_yml_injected"] = yml_action
@@ -4107,11 +4219,17 @@ def validate_credentials(
 
 def load_teams_map(teams_file: str) -> dict[str, str]:
     teams_map: dict[str, str] = {}
-    with open(teams_file, newline="", encoding="utf-8") as f:
+    with open(teams_file, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
+        fieldnames = [fn.strip() for fn in (reader.fieldnames or [])]
+        if "org" not in fieldnames or "teams" not in fieldnames:
+            raise ValueError(
+                f"CSV '{teams_file}' must have 'org' and 'teams' columns (found: {fieldnames})"
+            )
+        reader.fieldnames = fieldnames
         for row in reader:
             org_name = (row.get("org") or "").strip()
-            teams_value = (row.get("teams") or "").strip().strip('"')
+            teams_value = (row.get("teams") or "").strip()
             if org_name:
                 teams_map[org_name] = teams_value
     print(f"[teams-map] Loaded {len(teams_map)} org->teams mappings from {teams_file}")
@@ -4200,7 +4318,7 @@ def process_org(
                 log=buf.add,
                 include_iac_rbac=ctx.do_iac_rbac,
             )
-            entry["fix_repos"] = {
+            fix_entry: dict[str, Any] = {
                 "repo_exists": health.repo_exists,
                 "repo_empty": health.repo_empty,
                 "default_branch": health.default_branch,
@@ -4212,6 +4330,9 @@ def process_org(
                 "reimport_action": health.reimport_action,
                 "needs_remediation": health.needs_remediation,
             }
+            if health.teams_files:
+                fix_entry["teams_files"] = health.teams_files
+            entry["fix_repos"] = fix_entry
             with ctx.stats_lock:
                 ctx.stats.fix_repos_checked += 1
                 if not health.repo_exists or health.repo_empty:
@@ -4222,7 +4343,9 @@ def process_org(
                     ctx.stats.default_branch_ok += 1
                 elif health.default_branch_action == "set_to_main":
                     ctx.stats.default_branch_fixed += 1
-                elif health.default_branch_action not in ("not_checked", "read_failed"):
+                elif health.default_branch_action in ("failed", "read_failed") or (
+                    not ctx.dry_run and health.default_branch_action == "branch_not_found"
+                ):
                     ctx.stats.default_branch_failed += 1
 
                 ta = health.teams_action
@@ -4604,9 +4727,14 @@ def process_org(
             secrets_status = "  Secrets: [FAIL] (all missing)"
         elif sec_status == "partial":
             r_map = s.get("results", {})
-            ec = sum(1 for v in r_map.values() if v == "exists")
-            mc = sum(1 for v in r_map.values() if v == "missing")
-            secrets_status = f"  Secrets: [WARN] ({ec} exist, {mc} missing)"
+            if any(v in ("set", "failed") for v in r_map.values()):
+                sc = sum(1 for v in r_map.values() if v == "set")
+                fc = sum(1 for v in r_map.values() if v == "failed")
+                secrets_status = f"  Secrets: [FAIL] ({sc} set, {fc} failed)"
+            else:
+                ec = sum(1 for v in r_map.values() if v == "exists")
+                mc = sum(1 for v in r_map.values() if v == "missing")
+                secrets_status = f"  Secrets: [WARN] ({ec} exist, {mc} missing)"
         elif sec_status == "set":
             secrets_status = "  Secrets: [OK]"
         elif sec_status == "error":
@@ -4840,6 +4968,14 @@ def main() -> None:
               "VERACODE_API_KEY env vars.", file=sys.stderr)
         sys.exit(1)
 
+    if need_veracode_creds:
+        try:
+            import veracode_api_signing  # noqa: F401
+        except ImportError:
+            print("ERROR: Veracode API flags require veracode-api-signing.  "
+                  "Install with: pip install veracode-api-signing", file=sys.stderr)
+            sys.exit(1)
+
     teams_map: dict[str, str] = {}
     teams_file = args.set_teams_file or args.set_teams_hybrid
     if teams_file:
@@ -4910,39 +5046,6 @@ def main() -> None:
         print("              integration is not supported there.")
     print(f"{'=' * 60}\n")
 
-    outdir = Path(args.out)
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        if app is not None:
-            all_orgs = list_orgs_for_app(app, args.orgs_file)
-        else:
-            all_orgs = list_orgs(api_base, token, args.enterprise, args.orgs_file)
-    except OrgDiscoveryError as exc:
-        print(f"\n[ERROR] {exc}", file=sys.stderr)
-        sys.exit(2)
-
-    if args.orgs_file and args.enterprise:
-        try:
-            with open(args.orgs_file, encoding="utf-8") as f:
-                filter_orgs = {ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")}
-            filtered = [o for o in all_orgs if o in filter_orgs]
-            print(f"[OK] Filtered to {len(filtered)} orgs from {args.orgs_file}")
-            orgs = filtered
-        except Exception as exc:
-            print(f"[ERROR] Could not apply orgs-file filter: {exc}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        orgs = all_orgs
-
-    orgs_txt_path = outdir / "orgs.txt"
-    teams_map_csv_path = outdir / "teams_map.csv"
-
-    if args.dry_run or not orgs_txt_path.exists():
-        write_orgs_txt(orgs_txt_path, orgs)
-    if not teams_map_csv_path.exists():
-        write_teams_map_csv(teams_map_csv_path, orgs)
-
     validation_ok, validation_errors = validate_credentials(
         api_base=api_base,
         token=token,
@@ -4969,6 +5072,38 @@ def main() -> None:
             print(f"  - {error}", file=sys.stderr)
         print("\nPlease fix the credential issues and try again.", file=sys.stderr)
         sys.exit(1)
+
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if app is not None:
+            all_orgs = list_orgs_for_app(app, args.orgs_file)
+        else:
+            all_orgs = list_orgs(api_base, token, args.enterprise, args.orgs_file)
+    except OrgDiscoveryError as exc:
+        print(f"\n[ERROR] {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if args.orgs_file and args.enterprise:
+        try:
+            filter_orgs = set(_read_orgs_file(args.orgs_file))
+            filtered = [o for o in all_orgs if o in filter_orgs]
+            print(f"[OK] Filtered to {len(filtered)} orgs from {args.orgs_file}")
+            orgs = filtered
+        except Exception as exc:
+            print(f"[ERROR] Could not apply orgs-file filter: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        orgs = all_orgs
+
+    orgs_txt_path = outdir / "orgs.txt"
+    teams_map_csv_path = outdir / "teams_map.csv"
+
+    if args.dry_run or not orgs_txt_path.exists():
+        write_orgs_txt(orgs_txt_path, orgs)
+    if not teams_map_csv_path.exists():
+        write_teams_map_csv(teams_map_csv_path, orgs)
 
     checkpoint_file = outdir / "checkpoint.json"
     start_index = 0
@@ -5095,55 +5230,40 @@ def main() -> None:
             print(f"[PARALLEL] Running with {workers} workers\n")
             progress = ProgressDisplay(workers)
 
-            _slot_sem = threading.Semaphore(workers)
-            _slot_pool = list(range(workers))
-            _slot_lock = threading.Lock()
-
-            def _acquire_slot() -> int:
-                _slot_sem.acquire()
-                with _slot_lock:
-                    return _slot_pool.pop(0)
-
-            def _release_slot(slot_id: int) -> None:
-                with _slot_lock:
-                    _slot_pool.append(slot_id)
-                _slot_sem.release()
-
-            def _process_org_with_slot(
-                org: str, idx: int, org_buf: OrgBuffer
-            ) -> OrgBuffer:
-                slot_id = _acquire_slot()
-                org_buf._slot_id = slot_id  # type: ignore[attr-defined]
+            def _process_org_task(org: str, idx: int, org_buf: OrgBuffer) -> OrgBuffer:
+                if ctx.stop_event.is_set():
+                    return org_buf
                 progress.start(org, idx, total_orgs)
-                try:
-                    process_org(org, idx, ctx, _cached_clone_dir, org_buf)
-                finally:
-                    _release_slot(slot_id)
+                process_org(org, idx, ctx, _cached_clone_dir, org_buf)
                 return org_buf
 
+            executor = ThreadPoolExecutor(max_workers=workers)
+            interrupted_in_pool = False
             try:
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    all_futures: dict[Any, tuple[str, OrgBuffer]] = {}
-                    for idx, org in enumerate(orgs, 1):
-                        org_buf = OrgBuffer(org, idx, total_orgs, flush_on_add=False)
-                        f = executor.submit(_process_org_with_slot, org, idx, org_buf)
-                        all_futures[f] = (org, org_buf)
+                all_futures: dict[Any, tuple[str, OrgBuffer]] = {}
+                for idx, org in enumerate(orgs, 1):
+                    org_buf = OrgBuffer(org, idx, total_orgs, flush_on_add=False)
+                    f = executor.submit(_process_org_task, org, idx, org_buf)
+                    all_futures[f] = (org, org_buf)
 
-                    for future in as_completed(all_futures):
-                        org_name, org_buf = all_futures[future]
-                        slot_id = getattr(org_buf, "_slot_id", None)
-                        try:
-                            future.result()
-                        except Exception as exc:
-                            tprint(f"[ERROR] Unhandled exception for org {org_name}: {exc}")
-                            with ctx.stats_lock:
-                                ctx.stats.orgs_raised += 1
-                            record_org_result(ctx, org_name, failed=True)
-                        if slot_id is not None:
-                            org_buf.flush_then_clear(progress, slot_id)
-                        else:
-                            org_buf.flush()
+                for future in as_completed(all_futures):
+                    org_name, org_buf = all_futures[future]
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        tprint(f"[ERROR] Unhandled exception for org {org_name}: {exc}")
+                        with ctx.stats_lock:
+                            ctx.stats.orgs_raised += 1
+                        record_org_result(ctx, org_name, failed=True)
+                    org_buf.flush()
+            except KeyboardInterrupt:
+                interrupted_in_pool = True
+                ctx.stop_event.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
             finally:
+                if not interrupted_in_pool:
+                    executor.shutdown(wait=True)
                 progress.stop()
         else:
             for idx, org in enumerate(orgs, 1):
@@ -5162,12 +5282,30 @@ def main() -> None:
         if _cached_clone_dir and os.path.exists(_cached_clone_dir):
             shutil.rmtree(_cached_clone_dir, ignore_errors=True)
         # Always turn the JSONL report into a JSON array, even on interrupt/crash.
-        finalize_report(report_path)
+        with ctx.report_lock:
+            finalize_report(report_path)
 
-    write_csv(outdir / "missing_veracode_repo.csv", ["organization", "repo_name", "note"], ctx.missing_repo_rows)
-    write_csv(outdir / "missing_workflow_app.csv", ["organization", "app_slug", "note"], ctx.missing_app_rows)
-    write_csv(outdir / "manual_install_links.csv", ["organization", "install_link", "reason"], ctx.manual_links_rows)
-    write_csv(outdir / "actions_allowlist_issues.csv", ["organization", "status", "missing_or_detail"], ctx.actions_allowlist_rows)
+    resumed_completed = set(resumed[0]) if resumed is not None else set()
+
+    def _write_or_merge_csv(path: Path, header: list[str], rows: list[list[Any]]) -> None:
+        if resumed_completed and path.exists():
+            kept: list[list[Any]] = []
+            try:
+                with path.open("r", newline="", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)  # skip header
+                    for prev_row in reader:
+                        if prev_row and prev_row[0].lstrip("'") in resumed_completed:
+                            kept.append(prev_row)
+            except OSError:
+                kept = []
+            rows = kept + rows
+        write_csv(path, header, rows)
+
+    _write_or_merge_csv(outdir / "missing_veracode_repo.csv", ["organization", "repo_name", "note"], ctx.missing_repo_rows)
+    _write_or_merge_csv(outdir / "missing_workflow_app.csv", ["organization", "app_slug", "note"], ctx.missing_app_rows)
+    _write_or_merge_csv(outdir / "manual_install_links.csv", ["organization", "install_link", "reason"], ctx.manual_links_rows)
+    _write_or_merge_csv(outdir / "actions_allowlist_issues.csv", ["organization", "status", "missing_or_detail"], ctx.actions_allowlist_rows)
 
     st = ctx.stats
     st.end_time = datetime.now()
@@ -5222,11 +5360,11 @@ def main() -> None:
               f"{st.teams_link_already} already linked, "
               f"{st.teams_link_failed} failed (of {link_total} orgs)")
 
-    if do_set_teams:
+    if do_set_teams or (do_fix_repos and (st.teams_updated or st.teams_skipped or st.teams_failed)):
         teams_total = st.teams_updated + st.teams_skipped + st.teams_failed
         print(f"Teams Injection : {st.teams_updated} updated, {st.teams_skipped} already current/skipped, {st.teams_failed} failed (of {teams_total} orgs)")
 
-    if do_update_yml:
+    if do_update_yml or (do_fix_repos and (st.yml_updated or st.yml_skipped or st.yml_failed)):
         yml_total = st.yml_updated + st.yml_skipped + st.yml_failed
         print(f"veracode.yml    : {st.yml_updated} updated, {st.yml_skipped} skipped, {st.yml_failed} failed (of {yml_total} orgs)")
 
