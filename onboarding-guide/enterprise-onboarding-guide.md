@@ -4,7 +4,7 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 
 > **Rolling out to just one org or a short known list?** Use the [Per-Org Onboarding Guide](per-org-onboarding-guide.md) instead — it needs fewer permissions and only touches the orgs you list.
 
-## The Path (5 Steps)
+## Main Steps (5 Steps)
 
 1. **Prepare**: Set up your Enterprise GitHub App, Veracode credentials, and `veracode.yml` gating
 2. **Discover & dry run**: Pull the enterprise org list and review it (read-only)
