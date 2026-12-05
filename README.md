@@ -23,7 +23,7 @@ Read these before your first `--apply` — they are the mistakes that break scan
 1. **Missing Veracode teams break scans:** Whenever you pass `--set-teams-*`, also pass `--create-teams` so the team exists on Veracode before workflows reference it.
 2. **Service account scoping matters:**
    - **Per-org service accounts (`--provision-service-accounts`, recommended):** Created per org (`sa-gh-{org}`), restricted strictly to that org's Veracode team, with `uploadapi`, `apisubmitanyscan`, and `resultsapi`.
-   - **Shared / placeholder service account (`VERACODE_SA_API_*`):** Must have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team it assigns — otherwise scans assigning `--teams` will fail.
+   - **Shared service account (`VERACODE_SA_API_*`):** Must have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team it assigns — otherwise scans assigning `--teams` will fail.
 3. **One team per org for Veracode API flags:** `--create-teams`, `--link-teams-to-workspaces`, and `--provision-service-accounts` treat the resolved team value as a **single** team name. Do not use comma-separated values with those flags.
 4. **Default `veracode.yml` gates SCA errors and IaC policy findings:** Edit [veracode.yml](veracode.yml) *before* `--import-repo` if onboarding should not break builds (see [veracode.yml](#veracodeyml)).
 5. **Actions policies can block scans:** `--fix-actions-allowlist` fixes `selected` allowlists and enables `veracode` on selected-repo policies automatically, but never overrides `local_only` or `actions_disabled` — fix those manually in `Settings > Actions > General`.
@@ -53,9 +53,9 @@ pip install -r requirements.txt
 
 -----
 
-## Quick Start (Recommended Automated Path)
+## Quick Start
 
-This is the recommended path using a [classic PAT](#github-token) and per-org Veracode service accounts:
+This is the recommended setup using a [classic PAT](#github-token) and per-org Veracode service accounts:
 
 1. **Configure credentials:**
 
@@ -94,7 +94,7 @@ This is the recommended path using a [classic PAT](#github-token) and per-org Ve
 
 6. **Verify:** Re-run the dry run (with `--set-teams-auto --provision-service-accounts --rotate-expiring-days 30`) and open an issue titled `Veracode All Scans` in a repo to confirm scans run end-to-end.
 
-> **Starting with a shared placeholder service account first?** Omit `--provision-service-accounts` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` (with `No Team Restrictions`). Cut over to per-org accounts later with `--provision-service-accounts --skip-agent-token`.
+> **Using a shared service account instead?** Omit `--provision-service-accounts` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` (with `No Team Restrictions`).
 
 -----
 
@@ -224,7 +224,6 @@ Searches `/api/authn/v2/teams` for an exact name match and creates the team if m
 
 Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns it to the org's resolved team, generates fresh HMAC credentials (`POST /api/authn/v2/api_credentials/user_id/{user_id}`), smoke-tests them (`GET /api/authn/v2/users/self`), and encrypts them straight into `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets (never written to disk or reports).
 
-- **Two-phase rollout option:** Start onboarding with a shared placeholder service account (`VERACODE_SA_API_ID`/`KEY` with `noteamrestrictionapi`), then cut over to per-org team-scoped accounts later using `--provision-service-accounts --skip-agent-token`.
 - **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template` (e.g. `appsec+veracode-{org}@company.com`); Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
 - **Roles:** Defaults to `uploadapi,apisubmitanyscan,resultsapi` (`--sa-roles`), scoped strictly to the org's team (no `noteamrestrictionapi`). Startup validation checks these against `GET /api/authn/v2/roles` and warns on mismatches.
 - **Expiration-aware rotation & dry-run audit:** Pass `--rotate-expiring-days 30` to inspect `GET /api/authn/v2/api_credentials/user_id/{user_id}` (`expiration_ts`) and rotate only missing, expired, or expiring keys (fresh orgs with existing secrets are untouched). In `--dry-run`, `--provision-service-accounts` or `--rotate-expiring-days N` writes `out/expiring_service_accounts.csv`.
@@ -234,7 +233,7 @@ Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns 
 python script.py --dry-run --orgs-file rollout-orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
 
-# Cut over from a placeholder account, or rotate only expiring keys
+# Rotate only expiring keys without touching SCA agent tokens
 python script.py --apply --orgs-file rollout-orgs.txt \
   --set-teams-auto --set-secrets --provision-service-accounts \
   --sa-email-template "appsec+veracode-{org}@company.com" \
