@@ -1,6 +1,6 @@
 # Veracode Bulk GitHub Workflow Integration
 
-`script.py` automates rolling out and maintaining the [Veracode GitHub Workflow Integration](https://github.com/veracode/github-actions-integration) across GitHub organizations. In one idempotent, resumable pass per org it can self-install your rollout GitHub App, create and import the `veracode` repo, install `veracode-workflow-app`, fix `selected` Actions allowlists, create Veracode teams, wire teams into scan workflows, provision and rotate per-org team-scoped Veracode API service accounts, set org Actions secrets and SCA workspaces, and link teams to workspaces.
+`script.py` automates rolling out and maintaining the [Veracode GitHub Workflow Integration](https://github.com/veracode/github-actions-integration) across GitHub organizations. In one idempotent, resumable pass per org it can create and import the `veracode` repo, fix `selected` Actions allowlists, create Veracode teams, wire teams into scan workflows, provision and rotate per-org team-scoped Veracode API service accounts, set org Actions secrets and SCA workspaces, and link teams to workspaces.
 
 > Community tool, not officially supported by Veracode. Not supported in the Veracode US Federal Region.
 
@@ -8,11 +8,11 @@
 
 New to this tool? Follow the step-by-step guide that matches your scope:
 
-|Scenario|Guide|Auth|Automation level|
-|---|---|---|---|
-|Roll out across a GitHub Enterprise (or central platform team)|[Enterprise Onboarding Guide](onboarding-guide/enterprise-onboarding-guide.md)|Enterprise GitHub App *(recommended)*|Zero-click: self-installs apps, fixes `selected` allowlists, provisions & rotates per-org Veracode service accounts|
-|Roll out to one org or a known list of orgs|[Per-Org Onboarding Guide](onboarding-guide/per-org-onboarding-guide.md)|GitHub App or classic PAT|Scoped strictly to your `orgs.txt`|
-|Ongoing new-org onboarding + monthly key rotation|[examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml)|Enterprise GitHub App|Unattended GitHub Actions cron|
+|Scenario|Guide|Scope|
+|---|---|---|
+|Roll out across a GitHub Enterprise (or central platform team)|[Enterprise Onboarding Guide](onboarding-guide/enterprise-onboarding-guide.md)|`--enterprise` discovery -> reviewed `rollout-orgs.txt`|
+|Roll out to one org or a known list of orgs|[Per-Org Onboarding Guide](onboarding-guide/per-org-onboarding-guide.md)|Scoped strictly to your `orgs.txt`|
+|Ongoing new-org onboarding + monthly key rotation|[examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml)|Unattended GitHub Actions cron|
 
 -----
 
@@ -23,13 +23,14 @@ Read these before your first `--apply` — they are the mistakes that break scan
 1. **Missing Veracode teams break scans:** Whenever you pass `--set-teams-*`, also pass `--create-teams` so the team exists on Veracode before workflows reference it.
 2. **Service account scoping matters:**
    - **Per-org service accounts (`--provision-service-accounts`, recommended):** Created per org (`sa-gh-{org}`), restricted strictly to that org's Veracode team, with `uploadapi`, `apisubmitanyscan`, and `resultsapi`.
-   - **Shared / placeholder service account (`VERACODE_SA_API_*`):** Must have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team it assigns — otherwise scans assigning `--teams` will fail.
+   - **Shared service account (`VERACODE_SA_API_*`):** Must have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team it assigns — otherwise scans assigning `--teams` will fail.
 3. **One team per org for Veracode API flags:** `--create-teams`, `--link-teams-to-workspaces`, and `--provision-service-accounts` treat the resolved team value as a **single** team name. Do not use comma-separated values with those flags.
 4. **Default `veracode.yml` gates SCA errors and IaC policy findings:** Edit [veracode.yml](veracode.yml) *before* `--import-repo` if onboarding should not break builds (see [veracode.yml](#veracodeyml)).
 5. **Actions policies can block scans:** `--fix-actions-allowlist` fixes `selected` allowlists and enables `veracode` on selected-repo policies automatically, but never overrides `local_only` or `actions_disabled` — fix those manually in `Settings > Actions > General`.
-6. **Re-running `--set-secrets` rotates `VERACODE_AGENT_TOKEN`:** Pass `--skip-agent-token` when rotating only `VERACODE_API_ID`/`KEY`, or pass `--rotate-expiring-days 30` with `--provision-service-accounts` to leave healthy orgs untouched.
-7. **Human Veracode Administrator required for SCA:** Creating SCA workspaces, rotating agent tokens, and linking teams require a **human** Veracode Administrator. Identity-only runs (`--create-teams`, or `--set-secrets --provision-service-accounts --skip-agent-token`) also accept an API service account with `Admin API`.
-8. **Pilot 1 org first:** Always test your full command against a 1-org `pilot.txt` before rolling out to the whole enterprise.
+6. **App installation is manual with a PAT:** GitHub's PAT APIs cannot install third-party GitHub Apps. After `--apply`, install `veracode-workflow-app` on each org using `out/manual_install_links.csv`.
+7. **Re-running `--set-secrets` rotates `VERACODE_AGENT_TOKEN`:** Pass `--skip-agent-token` when rotating only `VERACODE_API_ID`/`KEY`, or pass `--rotate-expiring-days 30` with `--provision-service-accounts` to leave healthy orgs untouched.
+8. **Human Veracode Administrator required for SCA:** Creating SCA workspaces, rotating agent tokens, and linking teams require a **human** Veracode Administrator. Identity-only runs (`--create-teams`, or `--set-secrets --provision-service-accounts --skip-agent-token`) also accept an API service account with `Admin API`.
+9. **Pilot 1 org first:** Always test your full command against a 1-org `pilot.txt` before rolling out to the whole enterprise.
 
 -----
 
@@ -41,10 +42,9 @@ Read these before your first `--apply` — they are the mistakes that break scan
 |`requests`, `PyYAML`|Always (edited workflows and `veracode.yml` are validated before writing)|
 |`veracode-api-signing`|`--create-teams`, `--set-secrets`, `--provision-service-accounts`, `--link-teams-to-workspaces`|
 |`pynacl`|`--set-secrets` (checked at startup)|
-|`PyJWT[crypto]>=2.15.1`|GitHub App auth (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`)|
 |`git` (>= 2.31) on `PATH`|`--import-repo`, and `--fix-repos` when re-importing a broken repo|
 |`veracode.yml` next to `script.py`|`--import-repo` and `--fix-repos`|
-|Enterprise GitHub App *(recommended)* or classic PAT|GitHub API access (see [GitHub Enterprise App Setup](#github-enterprise-app-setup) / [GitHub Token](#github-token-pat-fallback))|
+|Classic GitHub PAT (org owner)|GitHub API access (see [GitHub Token](#github-token))|
 |Veracode Administrator account|Veracode API flags (see [Credentials](#credentials))|
 
 ```bash
@@ -53,15 +53,14 @@ pip install -r requirements.txt
 
 -----
 
-## Quick Start (Recommended Automated Path)
+## Quick Start
 
-This is the fully automated path using an [Enterprise GitHub App](#github-enterprise-app-setup) and per-org Veracode service accounts:
+This is the recommended setup using a [classic PAT](#github-token) and per-org Veracode service accounts:
 
 1. **Configure credentials:**
 
    ```bash
-   export GITHUB_APP_ID="123456"
-   export GITHUB_APP_PRIVATE_KEY="/path/to/app.private-key.pem"
+   export GITHUB_TOKEN="ghp_..."
    export VERACODE_API_ID="admin_api_id"        # human Administrator
    export VERACODE_API_KEY="admin_api_key"
    export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
@@ -79,9 +78,7 @@ This is the fully automated path using an [Enterprise GitHub App](#github-enterp
    ```bash
    python script.py --apply --enterprise YOUR-ENTERPRISE \
      --orgs-file pilot.txt \
-     --install-self \
      --import-repo \
-     --install-app \
      --fix-actions-allowlist \
      --set-teams-auto \
      --create-teams \
@@ -91,13 +88,13 @@ This is the fully automated path using an [Enterprise GitHub App](#github-enterp
      --link-teams-to-workspaces
    ```
 
-4. **Roll out to all reviewed orgs:** Swap `pilot.txt` for `rollout-orgs.txt` and add `--workers 5`. If interrupted, re-run the same command with `--continue`.
+4. **Install `veracode-workflow-app`:** Open the org's URL from `out/manual_install_links.csv` as an org owner and install on **All repositories**.
 
-5. **Verify:** Re-run the dry run (with `--set-teams-auto --provision-service-accounts --rotate-expiring-days 30`) and open an issue titled `Veracode All Scans` in a repo to confirm scans run end-to-end.
+5. **Roll out to all reviewed orgs:** Swap `pilot.txt` for `rollout-orgs.txt` and add `--workers 5`. If interrupted, re-run the same command with `--continue`. Then install `veracode-workflow-app` on the remaining orgs using `out/manual_install_links.csv`.
 
-> **Starting with a shared placeholder service account first?** Omit `--provision-service-accounts` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` (with `No Team Restrictions`). Cut over to per-org accounts later with `--provision-service-accounts --skip-agent-token`.
->
-> **Using a classic PAT instead of a GitHub App?** Omit `--install-self` and `--install-app`, and install `veracode-workflow-app` manually from `out/manual_install_links.csv`.
+6. **Verify:** Re-run the dry run (with `--set-teams-auto --provision-service-accounts --rotate-expiring-days 30`) and open an issue titled `Veracode All Scans` in a repo to confirm scans run end-to-end.
+
+> **Using a shared service account instead?** Omit `--provision-service-accounts` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` (with `No Team Restrictions`).
 
 -----
 
@@ -105,15 +102,14 @@ This is the fully automated path using an [Enterprise GitHub App](#github-enterp
 
 The script orders every step automatically so dependencies exist before later steps reference them:
 
-1. **Auth / `--install-self`**: Mints the org's GitHub App token. If the rollout App is not installed on the org yet and `--install-self` is set, installs it via the Enterprise Apps API (`repository_selection: all`) and continues in the same run.
-2. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, mirror-imports `veracode/github-actions-integration`, sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
-3. **`--create-teams`**: Creates the org's resolved Veracode team if missing.
-4. **`--set-teams-*`**: Writes `teams:` into the policy and sandbox workflows and converts the IaC/Secrets workflow to the Veracode CLI with RBAC (unless `--skip-iac-rbac`).
-5. **`--install-app` + app check**: Checks if `veracode-workflow-app` is installed; installs (or unsuspends) it via the Enterprise Apps API if missing.
-6. **Actions allowlist check + `--fix-actions-allowlist`**: Checks `/orgs/{org}/actions/permissions`; with `--fix-actions-allowlist`, enables `veracode` on selected-repo policies and merges missing Veracode patterns into `selected` allowlists.
-7. **`--update-veracode-yml`**: Updates `veracode.yml` if requested.
-8. **`--set-secrets`** *(+ `--provision-service-accounts`, `--rotate-expiring-days`, `--skip-agent-token`)*: Fetches the GitHub Actions public key first, resolves/creates the SCA workspace (unless `--skip-agent-token`), provisions/updates the per-org API service account, generates and smoke-tests fresh credentials, and encrypts/writes the org secrets.
-9. **`--link-teams-to-workspaces`**: Links the org's Veracode team to its SCA workspace.
+1. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, mirror-imports `veracode/github-actions-integration`, sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
+2. **`--create-teams`**: Creates the org's resolved Veracode team if missing.
+3. **`--set-teams-*`**: Writes `teams:` into the policy and sandbox workflows and converts the IaC/Secrets workflow to the Veracode CLI with RBAC (unless `--skip-iac-rbac`).
+4. **App check**: Checks whether `veracode-workflow-app` is installed (and not suspended). Missing or suspended orgs are written to `out/missing_workflow_app.csv` and `out/manual_install_links.csv`.
+5. **Actions allowlist check + `--fix-actions-allowlist`**: Checks `/orgs/{org}/actions/permissions`; with `--fix-actions-allowlist`, enables `veracode` on selected-repo policies and merges missing Veracode patterns into `selected` allowlists.
+6. **`--update-veracode-yml`**: Updates `veracode.yml` if requested.
+7. **`--set-secrets`** *(+ `--provision-service-accounts`, `--rotate-expiring-days`, `--skip-agent-token`)*: Fetches the GitHub Actions public key first, resolves/creates the SCA workspace (unless `--skip-agent-token`), provisions/updates the per-org API service account, generates and smoke-tests fresh credentials, and encrypts/writes the org secrets.
+8. **`--link-teams-to-workspaces`**: Links the org's Veracode team to its SCA workspace.
 
 An import that finished after a timeout is detected on the next run (no `default-veracode.yml` yet), and the missing post-import steps complete automatically.
 
@@ -123,8 +119,7 @@ An import that finished after a timeout is detected on the next run (no `default
 
 |Variable|Used for|Account|
 |---|---|---|
-|`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`|All GitHub calls (per-org + enterprise installation tokens)|Enterprise GitHub App, see [GitHub Enterprise App Setup](#github-enterprise-app-setup)|
-|`GITHUB_TOKEN`|Fallback when App variables are not set (`--token-env NAME` overrides)|Classic PAT, see [GitHub Token](#github-token-pat-fallback)|
+|`GITHUB_TOKEN`|All GitHub calls (`--token-env NAME` overrides)|Classic PAT, see [GitHub Token](#github-token)|
 |`VERACODE_API_ID` / `VERACODE_API_KEY`|Veracode API calls: teams, service accounts, SCA workspaces, agent tokens, links. Never stored in GitHub.|**Human user** with **Administrator** role|
 |`VERACODE_SA_API_ID` / `VERACODE_SA_API_KEY`|Stored as `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets. **Not required** when `--provision-service-accounts` is set.|API service account|
 |`VERACODE_SA_EMAIL_TEMPLATE`|Default for `--sa-email-template` (e.g. `appsec+veracode-{org}@company.com`)|-|
@@ -142,75 +137,9 @@ Missing variables abort at startup, and credentials are validated against GitHub
 
 -----
 
-## GitHub Enterprise App Setup
+## GitHub Token
 
-Using an **enterprise-owned GitHub App** is the recommended auth mode. It replaces classic PATs (no per-org SAML SSO authorization), mints short-lived 1-hour installation tokens automatically, and unlocks the Enterprise Apps API (`--enterprise` discovery, `--install-self`, and automatic `veracode-workflow-app` installation via `--install-app`).
-
-> **Ownership requirement:** GitHub only allows the **Enterprise organization installations** permission on a GitHub App **owned by the enterprise itself**. An App owned by a personal account or a single organization cannot use `--install-app` or `--install-self`.
-
-### 1. Create the App under your Enterprise
-
-Open `https://github.com/enterprises/YOUR-ENTERPRISE/settings/apps` (**Enterprise Settings > GitHub Apps > New GitHub App**) and set:
-
-|Setting|Value|
-|---|---|
-|GitHub App name|Any unique name (e.g. `veracode-rollout-app`)|
-|Homepage URL|Your internal docs or central platform repo URL|
-|Webhook|**Uncheck Active** (not used)|
-|Where can this GitHub App be installed?|**Only on this account** (required for enterprise installation permissions)|
-
-### 2. Grant Permissions
-
-Set the permissions below under **Permissions & events**. Startup validation checks both the App manifest (`GET /app`) and the live enterprise installation token and warns about any gaps.
-
-|Category|Permission (UI)|Access|API key|Needed for|
-|---|---|---|---|---|
-|Repository|Administration|Read and write|`administration`|Create `veracode` repo, set default branch to `main`|
-|Repository|Contents|Read and write|`contents`|Mirror import, `veracode.yml`, repo files|
-|Repository|Metadata|Read-only *(auto)*|`metadata`|Repo ID lookups for secret visibility and Actions repo enablement|
-|Repository|Workflows|Read and write|`workflows`|Push/edit `.github/workflows/*` (`--import-repo`, `--set-teams-*`, `--fix-repos`)|
-|Organization|Administration|Read-only *(**Read and write** for `--fix-actions-allowlist`)*|`organization_administration`|Check `veracode-workflow-app` & Actions policy (write to auto-fix `selected` allowlists and enable `veracode`)|
-|Organization|Secrets|Read and write *(Read-only for dry run)*|`organization_secrets`|Read/write `VERACODE_API_ID`, `VERACODE_API_KEY`, `VERACODE_AGENT_TOKEN`|
-|Enterprise|Enterprise organization installations|Read and write *(Read-only for `--enterprise` discovery only)*|`enterprise_organization_installations`|`--enterprise` org discovery, `--install-self`, and `--install-app` (`veracode-workflow-app`)|
-
-### 3. Generate a Private Key
-
-On the App's **General** settings page:
-1. Copy the **App ID**.
-2. Under **Private keys**, click **Generate a private key** to download the `.pem` file.
-
-### 4. Install the App (Enterprise vs. Organizations)
-
-In GitHub, an **enterprise installation** and **organization installations** are separate scopes:
-
-1. **Install on your Enterprise account (required once):** From the App's **Install App** tab, install it on your enterprise. This grants the `Enterprise organization installations` token used for `--enterprise` discovery, `--install-self`, and `--install-app`.
-2. **Install on target Organizations (automatic or manual):** An enterprise installation does not grant repository/org access inside child orgs. Choose either:
-   - **Automatic (recommended):** Pass `--install-self` on your `--apply` run. Whenever an org does not have the rollout App yet, the script installs itself on that org (**All repositories**) and processes the org in the same run.
-   - **Manual:** Install the App on each target org and select **All repositories** (required so the App can access the `veracode` repo it creates).
-
-> **If you add permissions later** (for example upgrading Organization Administration to `Read and write` for `--fix-actions-allowlist`), approve the pending permission update on the Enterprise and organization installations or existing tokens will keep the old permissions.
-
-### 5. Configure and Verify
-
-```bash
-export GITHUB_APP_ID=123456
-export GITHUB_APP_PRIVATE_KEY=/path/to/app.private-key.pem   # or PEM text, or single-line PEM with \n
-
-# Verify JWT auth, enterprise installation token, and org discovery (read-only)
-python script.py --enterprise YOUR-ENTERPRISE
-```
-
-**Runtime behavior:**
-- Tokens are minted per org (`GET /orgs/{org}/installation` -> `POST /app/installations/{id}/access_tokens`) and per enterprise (`GET /enterprises/{enterprise}/installation`), cached in memory, renewed 10 minutes before their 1-hour expiry, and re-minted automatically on `401`.
-- Without `--orgs-file` or `--enterprise`, the script targets every org the App is currently installed on (`GET /app/installations`).
-- If `--enterprise` is omitted with `--install-app` or `--install-self`, the enterprise slug is auto-detected from the App's enterprise installation.
-- For standalone `--apply --install-app` runs (no other org-scoped apply flags), orgs do not need the rollout App installed individually. Otherwise, orgs without the App (when `--install-self` is not set) get a `github_app_auth` failure entry and are retried by `--continue`.
-
------
-
-## GitHub Token (PAT Fallback)
-
-Used only when `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` are not set. Requires a **classic personal access token** belonging to an **owner** of every target org. Cannot use `--install-app` or `--install-self`.
+Requires a **classic personal access token** belonging to an **owner** of every target org.
 
 |Scope|Needed for|Endpoints|
 |---|---|---|
@@ -220,6 +149,8 @@ Used only when `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` are not set. Requires 
 |`read:enterprise`|`--enterprise` discovery|GraphQL `enterprise { organizations }`|
 
 If orgs enforce SAML SSO, authorize the token per org (`Settings > Developer settings > Personal access tokens > Configure SSO`). Unauthorized orgs are hidden from discovery and reported in the [completeness check](#discovery).
+
+At startup the script validates the PAT (and warns on missing scopes for the chosen flags), admin Veracode credentials, shared service account credentials (if used), and Veracode roles/permissions before modifying any org.
 
 -----
 
@@ -237,9 +168,6 @@ If orgs enforce SAML SSO, authorize the token per org (`Settings > Developer set
 |Flag|Description|
 |---|---|
 |`--import-repo`|Create and import the `veracode` repo. See [What Runs Per Org](#what-runs-per-org-execution-order).|
-|`--install-self`|Install this rollout GitHub App itself (`repository_selection: all`) onto any org missing it via the Enterprise Apps API, then process that org in the same run.|
-|`--install-app`|Install `veracode-workflow-app` (`repository_selection: all`) on orgs missing it via the Enterprise Apps API. Requires enterprise-installed GitHub App auth.|
-|`--app-client-id CLIENT_ID`|Override the target app `client_id` for `--install-app` (default: auto-resolved from `GET /apps/veracode-workflow-app`).|
 |`--fix-actions-allowlist`|Merge missing Veracode patterns into `selected` Actions allowlists and enable `veracode` on selected-repo policies. Never weakens `local_only` or `actions_disabled`.|
 |`--set-teams-auto`|Team = org name.|
 |`--set-teams-file FILE`|Team from `teams_map.csv`; blank rows get no team.|
@@ -263,7 +191,7 @@ If orgs enforce SAML SSO, authorize the token per org (`Settings > Developer set
 
 |Flag|Default|Description|
 |---|---|---|
-|`--enterprise SLUG`|-|Discover orgs from the enterprise (`/enterprises/{enterprise}/apps/installable_organizations` in App mode; GraphQL in PAT mode). Also selects the enterprise for `--install-app` / `--install-self` (auto-detected if omitted).|
+|`--enterprise SLUG`|-|Discover orgs from the enterprise (GraphQL).|
 |`--orgs-file FILE`|-|One org per line, `#` comments allowed. Alone: the org list. With `--enterprise`: a filter.|
 |`--api-base URL`|`$GITHUB_API_BASE` or `https://api.github.com`|GHES: `https://HOST/api/v3`|
 |`--web-base URL`|`$GITHUB_WEB_BASE` or `https://github.com`|GHES: `https://HOST` (used for install links)|
@@ -296,7 +224,6 @@ Searches `/api/authn/v2/teams` for an exact name match and creates the team if m
 
 Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns it to the org's resolved team, generates fresh HMAC credentials (`POST /api/authn/v2/api_credentials/user_id/{user_id}`), smoke-tests them (`GET /api/authn/v2/users/self`), and encrypts them straight into `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets (never written to disk or reports).
 
-- **Two-phase rollout option:** Start onboarding with a shared placeholder service account (`VERACODE_SA_API_ID`/`KEY` with `noteamrestrictionapi`), then cut over to per-org team-scoped accounts later using `--provision-service-accounts --skip-agent-token`.
 - **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template` (e.g. `appsec+veracode-{org}@company.com`); Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
 - **Roles:** Defaults to `uploadapi,apisubmitanyscan,resultsapi` (`--sa-roles`), scoped strictly to the org's team (no `noteamrestrictionapi`). Startup validation checks these against `GET /api/authn/v2/roles` and warns on mismatches.
 - **Expiration-aware rotation & dry-run audit:** Pass `--rotate-expiring-days 30` to inspect `GET /api/authn/v2/api_credentials/user_id/{user_id}` (`expiration_ts`) and rotate only missing, expired, or expiring keys (fresh orgs with existing secrets are untouched). In `--dry-run`, `--provision-service-accounts` or `--rotate-expiring-days N` writes `out/expiring_service_accounts.csv`.
@@ -306,7 +233,7 @@ Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns 
 python script.py --dry-run --orgs-file rollout-orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
 
-# Cut over from a placeholder account, or rotate only expiring keys
+# Rotate only expiring keys without touching SCA agent tokens
 python script.py --apply --orgs-file rollout-orgs.txt \
   --set-teams-auto --set-secrets --provision-service-accounts \
   --sa-email-template "appsec+veracode-{org}@company.com" \
@@ -319,7 +246,7 @@ Grants each org's team visibility into its agent-based SCA workspace (`Manage Wo
 
 ### IaC/Secrets RBAC
 
-With a `--set-teams-*` flag, replaces the `veracode/container_iac_secrets_scanning` step in `veracode-iac-secrets-scan.yml` with a Veracode CLI step (`veracode scan ... --app-name "<org/repo>" --create-app --teams "<resolved teams>"`) so IaC/Secrets results appear under **Container & IaC Analysis** for the team instead of Security Leads only. Requires CLI 2.55.0+ from `tools.veracode.com` and a service account belonging to the assigned team (or with `noteamrestrictionapi`). Pass `--skip-iac-rbac` to leave the workflow untouched.
+With a `--set-teams-*` flag, replaces the `veracode/container_iac_secrets_scanning` step in `veracode-iac-secrets-scan.yml` with a Veracode CLI step (`veracode scan ... --app-name "<org/repo>" --create-app --teams "<resolved teams>"`) so IaC/Secrets results appear under **Container & IaC Analysis** for the team instead of Security Leads only. Requires CLI 2.55.0+ from `tools.veracode.com` (x64 Linux, Windows, or macOS runner — no Linux ARM build) and a service account belonging to the assigned team (or with `noteamrestrictionapi`). Pass `--skip-iac-rbac` to leave the workflow untouched.
 
 -----
 
@@ -327,9 +254,9 @@ With a `--set-teams-*` flag, replaces the `veracode/container_iac_secrets_scanni
 
 Copy [examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml) into `.github/workflows/` of a central platform repo to run unattended on a monthly schedule (plus manual dry-run / apply triggers):
 
-- Automatically onboards newly created enterprise orgs (`--install-self --import-repo --install-app --fix-actions-allowlist --set-teams-auto --create-teams --set-secrets --provision-service-accounts --link-teams-to-workspaces`).
+- Automatically onboards newly created enterprise orgs where the PAT is an owner (`--import-repo --fix-actions-allowlist --set-teams-auto --create-teams --set-secrets --provision-service-accounts --link-teams-to-workspaces`).
 - Rotates only per-org Veracode service account keys expiring within 30 days (`--rotate-expiring-days 30`), leaving healthy orgs untouched.
-- Uploads `out/` audit reports and CSVs as workflow artifacts.
+- Uploads `out/` audit reports and CSVs (including `manual_install_links.csv` for any newly added orgs that still need `veracode-workflow-app` installed manually) as workflow artifacts.
 
 -----
 
@@ -371,11 +298,11 @@ python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml /pat
 ## Discovery
 
 The org list is resolved in this order:
-1. **`--enterprise`**: `/enterprises/{enterprise}/apps/installable_organizations` in GitHub App mode, or GraphQL in PAT mode; filtered by `--orgs-file` if given.
+1. **`--enterprise`**: GraphQL, filtered by `--orgs-file` if given.
 2. **`--orgs-file`**: Used as the org list.
-3. **Neither**: `/app/installations` in GitHub App mode, or `/user/orgs` in PAT mode.
+3. **Neither**: `/user/orgs` (all orgs the token can see).
 
-In PAT mode, GraphQL timeouts (`502`/`504`) retry from the same cursor with halved page size (`100` -> `5`), and discovered count is compared against `totalCount` (warning on SAML SSO gaps). Review `out/orgs.txt` and pass a reviewed copy via `--orgs-file` before applying.
+GraphQL timeouts (`502`/`504`) retry from the same cursor with halved page size (`100` -> `5`). Discovered org count is compared against `totalCount` — any mismatch warns about SAML SSO gaps or hidden orgs. Review `out/orgs.txt` and pass a reviewed copy via `--orgs-file` before applying.
 
 -----
 
@@ -421,17 +348,16 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`teams_map.csv`|`org,teams` template (created only if missing).|
 |`audit_report_<timestamp>.json`|Full per-org JSON audit report (crash-safe JSONL finalized to JSON array).|
 |`missing_veracode_repo.csv`|Orgs without the `veracode` repo.|
-|`missing_workflow_app.csv`|Orgs without `veracode-workflow-app`.|
-|`manual_install_links.csv`|Manual install URLs (for PAT runs or failed `--install-app` fallback).|
+|`missing_workflow_app.csv`|Orgs without `veracode-workflow-app` (or where it is suspended).|
+|`manual_install_links.csv`|Manual install URLs for `veracode-workflow-app`.|
 |`actions_allowlist_issues.csv`|Orgs whose Actions policy still blocks required Veracode actions.|
 |`expiring_service_accounts.csv`|Dry-run SA audit: missing, drifted, expired, or expiring per-org service accounts.|
 |`checkpoint.json`|Resume state for `--continue`.|
 
 |Report field|Values|
 |---|---|
-|`self_app_install.status`|`installed`, `already_installed`, `install_failed:<status>`|
 |`veracode_repo.status`|`repo_exists`, `repo_exists_post_import_incomplete`, `repo_created_and_imported`, `repo_created_import_incomplete`, `repo_created_manual_import_required`, `missing`|
-|`workflow_app.status`|`already_installed`, `installed`, `missing`, `suspended`, `install_failed:<status>`, `error`|
+|`workflow_app.status`|`already_installed`, `missing`, `suspended`, `error`|
 |`actions_allowlist.status`|`all_allowed`, `selected_ok`, `local_only`, `selected_missing`, `actions_disabled`, `repo_not_enabled`, `no_permission`, `error` (`fix_action` added when `--fix-actions-allowlist` runs)|
 |`veracode_team_platform.action`|`created`, `already_exists`, `error`|
 |`teams_injection.action`|`teams_updated_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
@@ -453,15 +379,15 @@ Add `--api-base https://HOST/api/v3 --web-base https://HOST` (or set `GITHUB_API
 
 |Symptom|Fix|
 |---|---|
-|`Set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, or GITHUB_TOKEN`|Export your GitHub App credentials or a classic PAT (`--token-env`).|
-|`GitHub App lacks '...'` / `Enterprise installation token lacks ...`|Grant the permission on the App and **approve the updated permissions** on the enterprise/org installations.|
-|`--install-app` / `--install-self requires GitHub App auth`|PATs cannot install GitHub Apps; configure an [enterprise-owned GitHub App](#github-enterprise-app-setup).|
+|`ERROR: Set GITHUB_TOKEN environment variable.`|Export your classic PAT, or point `--token-env` at the variable holding it.|
+|`GitHub token is invalid or expired` / `lacks required permissions`|Check [token scopes](#github-token) (`admin:org`, `repo`, `workflow`, `read:enterprise`) and SAML SSO authorization per org.|
 |`--set-secrets requires pynacl`|`pip install pynacl`|
 |`--set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY`|Export the shared service account pair, or pass `--provision-service-accounts --sa-email-template "..."`.|
 |`--provision-service-accounts requires ...`|Pass `--set-secrets`, a `--set-teams-*` flag, and `--sa-email-template` with `{org}` or `{team}`.|
 |`Failed to generate API credentials` / `Generated credentials failed smoke test`|Verify `VERACODE_API_ID`/`KEY` has Administrator or Admin API role, check role names (`GET /api/authn/v2/roles`), and test on 1 pilot org first.|
 |`--link-teams-to-workspaces requires a teams mode`|Add a `--set-teams-*` flag.|
 |No teams created although `--create-teams` was set|Add a `--set-teams-*` flag; without one `--create-teams` is ignored.|
+|Discovery completeness warning|Review `out/orgs.txt` and pass a reviewed copy via `--orgs-file` (check SAML SSO authorization).|
 |`workspace_not_found`|Run `--set-secrets` (without `--skip-agent-token`) first, or create a workspace named after the org.|
 |`409 conflict after retry` / `protected branch`|Branch protection on `veracode/main` blocks direct pushes; relax the rule or apply via PR.|
 |Scans fail with team/permission error|Ensure the Veracode team exists (`--create-teams`) and the org's service account is in that team (or has `noteamrestrictionapi` if shared).|
