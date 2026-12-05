@@ -4,7 +4,7 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 
 > **Onboarding a whole GitHub Enterprise?** Use the [Enterprise Onboarding Guide](enterprise-onboarding-guide.md) instead.
 
-## The Path (4 Steps)
+## Main Steps (4 Steps)
 
 1. **Prepare**: Set up credentials, review `veracode.yml` gating, and build `orgs.txt`
 2. **Dry run**: Read-only audit of your orgs and team naming choice
