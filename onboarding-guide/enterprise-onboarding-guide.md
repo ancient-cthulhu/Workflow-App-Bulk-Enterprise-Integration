@@ -4,7 +4,7 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 
 > **Rolling out to just one org or a short known list?** Use the [Per-Org Onboarding Guide](per-org-onboarding-guide.md) instead — it needs fewer permissions and only touches the orgs you list.
 
-## Main Steps (5 Steps)
+## Steps
 
 1. **Prepare**: Set up your Enterprise GitHub App, Veracode credentials, and `veracode.yml` gating
 2. **Discover & dry run**: Pull the enterprise org list and review it (read-only)
@@ -24,7 +24,7 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 |GitHub PAT *(fallback)*|Classic PAT with `read:enterprise`, `admin:org`, `repo`, `workflow`, SSO-authorized per org. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (required for SCA workspaces and agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
 |Per-org service account email *(recommended)*|Email template with `{org}` or `{team}` (e.g. `appsec+veracode-{org}@company.com`). Veracode sends a welcome email per new account — add a mail filter on `to:appsec+veracode-`.|`VERACODE_SA_EMAIL_TEMPLATE`|
-|Shared placeholder SA *(optional alternative)*|Only if you want all orgs to scan with one shared account first before cutting over to per-org accounts. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`).|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
+|Shared SA *(optional alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`).|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
 |Python & Git|Python 3.9+ and `git` (>= 2.31) on `PATH` with outbound access to `github.com`|-|
 
 ### Check `veracode.yml` Build Gating First
@@ -43,9 +43,9 @@ export GITHUB_APP_PRIVATE_KEY="/path/to/app.private-key.pem"
 export VERACODE_API_ID="admin_api_id"
 export VERACODE_API_KEY="admin_api_key"
 export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
-# Only if using a shared placeholder SA instead of --provision-service-accounts:
-# export VERACODE_SA_API_ID="placeholder_sa_id"
-# export VERACODE_SA_API_KEY="placeholder_sa_key"
+# Only if using a shared SA instead of --provision-service-accounts:
+# export VERACODE_SA_API_ID="service_account_api_id"
+# export VERACODE_SA_API_KEY="service_account_api_key"
 ```
 
 > Not supported in the Veracode US Federal Region. On GHES, add `--api-base https://HOST/api/v3 --web-base https://HOST` to every command.
@@ -116,7 +116,7 @@ Type `yes` at the confirmation prompt. Then check the pilot org:
    - `veracode_team_workspace_link.action`: `linked` or `already_linked`
 2. Open a GitHub Issue in any repo in `your-pilot-org` titled **`Veracode All Scans`** and confirm Static, SCA, and IaC workflows run and report under the Veracode team.
 
-> **Using a shared placeholder SA for now?** Remove `--provision-service-accounts` and `--rotate-expiring-days 30` (and export `VERACODE_SA_API_ID`/`KEY`). You can switch orgs to per-org service accounts anytime later without touching repos or SCA agent tokens.
+> **Using a shared SA instead?** Remove `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`KEY`.
 >
 > **Using a PAT?** Remove `--install-self` and `--install-app`, then install `veracode-workflow-app` from `out/manual_install_links.csv`.
 
@@ -153,7 +153,7 @@ python script.py --apply --enterprise YOUR-ENTERPRISE \
 |`--set-teams-*`|Writes `teams:` into Static workflows and enables IaC/Secrets CLI RBAC|Results are unassigned; IaC/Secrets results hidden from devs|
 |`--create-teams`|Creates the Veracode team before workflows/SAs reference it|**Scans and SA provisioning fail** because the team does not exist|
 |`--set-secrets`|Creates SCA workspace + agent token and writes org Actions secrets|Scans fail with missing credentials|
-|`--provision-service-accounts`|Creates/updates per-org `sa-gh-{org}` scoped to its team, generates + verifies HMAC creds|All orgs share one broad placeholder credential|
+|`--provision-service-accounts`|Creates/updates per-org `sa-gh-{org}` scoped to its team, generates + verifies HMAC creds|All orgs share one broad service account credential|
 |`--rotate-expiring-days 30`|Rotates only missing, expired, or expiring (`<= 30d`) keys; skips fresh orgs|Every re-run needlessly rotates fresh credentials|
 |`--link-teams-to-workspaces`|Links each org's team to its SCA workspace|Team members cannot see SCA agent-based results|
 |`--workers 5`|Runs 5 orgs in parallel (~70 orgs/hour cap due to GitHub write limits)|Sequential (~1 org at a time)|
@@ -193,9 +193,8 @@ Copy [examples/scheduled-maintenance.yml](../examples/scheduled-maintenance.yml)
 |---|---|
 |Interrupted or partial failures|Same Step 3 command + `--continue`|
 |Audit expiring per-org service accounts|`--dry-run --orgs-file rollout-orgs.txt --set-teams-auto --provision-service-accounts --rotate-expiring-days 30`|
-|Cut over from placeholder SA to per-org SAs (no SCA churn)|`--apply --orgs-file rollout-orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --skip-agent-token`|
 |Rotate only expiring per-org SA keys|`--apply --orgs-file rollout-orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --rotate-expiring-days 30 --skip-agent-token`|
-|Rotate a shared placeholder SA|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file rollout-orgs.txt --set-secrets --skip-agent-token`|
+|Rotate a shared SA|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file rollout-orgs.txt --set-secrets --skip-agent-token`|
 |Repair existing repos (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file rollout-orgs.txt`, then `--apply --fix-repos ...` (mutually exclusive with `--import-repo`)|
 |Enable static build gating later|Edit `veracode.yml`, then `--apply --orgs-file rollout-orgs.txt --update-veracode-yml my-veracode.yml`|
 
