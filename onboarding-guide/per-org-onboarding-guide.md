@@ -4,7 +4,7 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 
 > **Onboarding a whole GitHub Enterprise?** Use the [Enterprise Onboarding Guide](enterprise-onboarding-guide.md) instead.
 
-## Main Steps (4 Steps)
+## Steps
 
 1. **Prepare**: Set up credentials, review `veracode.yml` gating, and build `orgs.txt`
 2. **Dry run**: Read-only audit of your orgs and team naming choice
@@ -21,7 +21,7 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 |GitHub PAT *(fallback)*|Classic PAT with `admin:org`, `repo`, `workflow`, belonging to an **owner** of every org in `orgs.txt`. Authorize SSO per org if SAML is enforced. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (needed for SCA workspaces & agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
 |Per-org SA email *(recommended)*|Email template for `--provision-service-accounts` (e.g. `appsec+veracode-{org}@company.com`). Creates one team-scoped API service account per org (`sa-gh-{org}`).|`VERACODE_SA_EMAIL_TEMPLATE`|
-|Shared placeholder SA *(alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team being assigned.|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
+|Shared SA *(alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team being assigned.|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
 |Python & Git|Python 3.9+ and `git` (>= 2.31) on `PATH` with outbound access to `github.com`|-|
 
 ### Check `veracode.yml` Build Gating First
@@ -183,7 +183,6 @@ Every operation is safe to re-run. Keep the same `--orgs-file` and teams flag yo
 |Start from a specific org|Same Step 2 command + `--skip-to ORG`|
 |Repos look wrong (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file orgs.txt`, then `--apply --fix-repos` with your teams flag|
 |Turn on static build gating later|Edit `veracode.yml`, then `--apply --orgs-file orgs.txt --update-veracode-yml my-veracode.yml`|
-|Cut over from placeholder SA to per-org SAs|`--apply --orgs-file orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --skip-agent-token`|
 |Rotate expiring per-org SA keys|`--apply --orgs-file orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --rotate-expiring-days 30 --skip-agent-token`|
 |Rotate shared SA credentials|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file orgs.txt --set-secrets --skip-agent-token`|
 |Onboard additional orgs|Put **only the new orgs** in a new file (or pass `--rotate-expiring-days 30` with `--provision-service-accounts` so existing orgs are untouched)|
