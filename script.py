@@ -58,6 +58,12 @@ _VERACODE_SECRET_NAMES: tuple[str, ...] = (
     "VERACODE_API_KEY",
     "VERACODE_AGENT_TOKEN",
 )
+_DEFAULT_SA_ROLES: tuple[str, ...] = (
+    "uploadapi",
+    "apisubmitanyscan",
+    "resultsapi",
+)
+_DEFAULT_SA_USERNAME_TEMPLATE = "sa-gh-{org}"
 
 # Required actions under the "selected" policy (actions/* skipped when github_owned_allowed is true).
 _REQUIRED_ACTION_PATTERNS: tuple[str, ...] = (
@@ -462,6 +468,8 @@ class RunStats:
     app_newly_installed: int = 0
     app_install_failed: int = 0
     app_missing: int = 0
+    self_app_installed: int = 0
+    self_app_install_failed: int = 0
     secrets_success: int = 0
     secrets_fail: int = 0
     secrets_checked: int = 0
@@ -481,6 +489,13 @@ class RunStats:
     teams_linked_to_workspace: int = 0
     teams_link_already: int = 0
     teams_link_failed: int = 0
+    sa_created: int = 0
+    sa_updated: int = 0
+    sa_already_current: int = 0
+    sa_rotated: int = 0
+    sa_fresh_skipped: int = 0
+    sa_expiring: int = 0
+    sa_failed: int = 0
     default_branch_fixed: int = 0
     default_branch_ok: int = 0
     default_branch_failed: int = 0
@@ -490,6 +505,8 @@ class RunStats:
     reimports_done: int = 0
     reimports_failed: int = 0
     actions_allowed: int = 0
+    actions_fixed: int = 0
+    actions_fix_failed: int = 0
     actions_missing: int = 0
     actions_no_permission: int = 0
     orgs_failed: int = 0      # orgs with at least one failed step (retried by --continue)
@@ -499,7 +516,8 @@ class RunStats:
 # Step failure counters; any > 0 (or orgs_failed > 0) exits with EXIT_FAILURES.
 _FAILURE_COUNTERS: tuple[str, ...] = (
     "secrets_fail", "yml_failed", "teams_failed", "teams_create_failed_on_platform",
-    "teams_link_failed", "default_branch_failed", "reimports_failed", "app_install_failed", "orgs_raised",
+    "teams_link_failed", "sa_failed", "default_branch_failed", "reimports_failed",
+    "app_install_failed", "self_app_install_failed", "actions_fix_failed", "orgs_raised",
 )
 EXIT_OK = 0
 EXIT_FAILURES = 3
@@ -805,6 +823,16 @@ class GitHubAppAuth:
         with self._org_lock(key):
             self._tokens.pop(key, None)
 
+    def register_installation(self, org: str, installation_id: int | None = None) -> None:
+        key = org.lower()
+        with self._org_lock(key):
+            self._not_installed.pop(key, None)
+            self._tokens.pop(key, None)
+            if installation_id is not None:
+                self._installation_ids[key] = int(installation_id)
+            else:
+                self._installation_ids.pop(key, None)
+
     def _cached_enterprise(self, key: str):
         entry = self._enterprise_tokens.get(key)
         return entry if entry and entry[1] - time.time() > self.REFRESH_MARGIN else None
@@ -919,8 +947,20 @@ class RunContext:
     secret_visibility: str = "selected"
     app: GitHubAppAuth | None = None
     do_install_app: bool = False
+    do_install_self: bool = False
+    do_fix_actions_allowlist: bool = False
     enterprise: str | None = None
     app_client_id: str | None = None
+    self_client_id: str | None = None
+    self_app_slug: str | None = None
+    do_provision_sa: bool = False
+    do_audit_sa: bool = False
+    do_skip_agent_token: bool = False
+    rotate_expiring_days: int | None = None
+    sa_email_template: str | None = None
+    sa_username_template: str = _DEFAULT_SA_USERNAME_TEMPLATE
+    sa_roles: tuple[str, ...] = _DEFAULT_SA_ROLES
+    expiring_sa_rows: list[list[str]] = field(default_factory=list)
     stats: RunStats = field(default_factory=RunStats)
     stats_lock: threading.Lock = field(default_factory=threading.Lock)
     rows_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -947,9 +987,14 @@ class RunContext:
 
     def __post_init__(self) -> None:
         if self.do_set_secrets:
-            if not self.veracode_api_id or not self.veracode_api_key:
+            if not self.do_skip_agent_token and (not self.veracode_api_id or not self.veracode_api_key):
                 raise ValueError("do_set_secrets requires veracode_api_id and veracode_api_key")
-            if not self.veracode_sa_api_id or not self.veracode_sa_api_key:
+            if self.do_provision_sa:
+                if not self.veracode_api_id or not self.veracode_api_key:
+                    raise ValueError("do_provision_sa requires veracode_api_id and veracode_api_key")
+                if not self.sa_email_template:
+                    raise ValueError("do_provision_sa requires sa_email_template")
+            elif not self.veracode_sa_api_id or not self.veracode_sa_api_key:
                 raise ValueError("do_set_secrets requires veracode_sa_api_id and veracode_sa_api_key")
         if self.do_create_teams:
             if not self.veracode_api_id or not self.veracode_api_key:
@@ -1458,8 +1503,12 @@ def entry_failed(entry: dict[str, Any]) -> bool:
                     for v in node.values()
                 )
             return any(
-                walk(v, "files_item" if key in ("files", "teams_files") else k)
-                for k, v in node.items() if k != "actions_allowlist"
+                (
+                    isinstance(v, dict) and str(v.get("fix_action", "")).startswith("failed")
+                    if k == "actions_allowlist"
+                    else walk(v, "files_item" if key in ("files", "teams_files") else k)
+                )
+                for k, v in node.items()
             )
         if isinstance(node, str) and (key in _STATUS_KEYS or key == "files_item"):
             return node.startswith(_FAILED_ACTION_PREFIXES) or node in _FAILED_EXACT_VALUES
@@ -1963,7 +2012,6 @@ def ensure_veracode_team(
     try:
         existing_id = _find_veracode_team_by_name(team_name, api_id, api_key, log)
     except VeracodeLookupError:
-        # Existence unknown: never create (could duplicate the team).
         return None, "error"
     if existing_id:
         return existing_id, "already_exists"
@@ -1972,6 +2020,366 @@ def ensure_veracode_team(
     if new_id:
         return new_id, "created"
     return None, "error"
+
+
+_SA_TEMPLATE_FIELD_RE = re.compile(r"\{([^}]*)\}")
+_SA_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _validate_sa_template(template: str, label: str, *, require_email: bool = False) -> str | None:
+    if not template or not template.strip():
+        return f"{label} cannot be empty"
+    fields = _SA_TEMPLATE_FIELD_RE.findall(template)
+    bad = [f for f in fields if f not in ("org", "team")]
+    if bad:
+        return f"{label} contains unsupported placeholder(s): {', '.join(bad)} (allowed: {{org}}, {{team}})"
+    if require_email:
+        if "@" not in template or template.startswith("@") or template.endswith("@"):
+            return f"{label} must be a valid email template (e.g. 'appsec+veracode-{{org}}@company.com')"
+        if not fields:
+            return f"{label} must include {{org}} or {{team}} so each service account has a unique email"
+    return None
+
+
+def _render_sa_template(template: str, org: str, team: str) -> str:
+    safe_org = _SA_SAFE_TOKEN_RE.sub("-", org.strip()).strip("-") or "org"
+    safe_team = _SA_SAFE_TOKEN_RE.sub("-", team.strip()).strip("-") or safe_org
+    return template.format(org=safe_org, team=safe_team)
+
+
+def _list_veracode_roles(api_id: str, api_key: str) -> set[str] | None:
+    try:
+        roles = _veracode_list_all("/api/authn/v2/roles", "roles", api_id, api_key, what="Veracode roles")
+    except VeracodeLookupError:
+        return None
+    return {str(r["role_name"]) for r in roles if r.get("role_name")}
+
+
+def _find_veracode_user_by_username(
+    user_name: str,
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> dict[str, Any] | None:
+    try:
+        users = _veracode_list_all(
+            "/api/authn/v2/users",
+            "users",
+            api_id,
+            api_key,
+            params={"user_name": user_name},
+            what="Veracode users (Identity API)",
+        )
+    except VeracodeLookupError as exc:
+        log(f"  [ERROR] {exc}")
+        raise
+    target = user_name.lower()
+    for user in users:
+        if str(user.get("user_name") or "").lower() == target and user.get("user_id"):
+            return user
+    return None
+
+
+def _get_veracode_user(user_id: str, api_id: str, api_key: str) -> dict[str, Any] | None:
+    r = veracode_request("GET", f"/api/authn/v2/users/{quote(user_id)}", api_id, api_key)
+    if r.status_code != 200:
+        return None
+    body = r.json() if r.content else None
+    return body if isinstance(body, dict) else None
+
+
+def _extract_veracode_error_message(r: requests.Response) -> str:
+    try:
+        body = r.json() if r.content else None
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        msg = body.get("message") or body.get("error") or body.get("error_description")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()[:200]
+    return f"HTTP {r.status_code}"
+
+
+def ensure_veracode_service_account(
+    user_name: str,
+    email_address: str,
+    team_id: str,
+    roles: tuple[str, ...],
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> tuple[str | None, str]:
+    try:
+        existing = _find_veracode_user_by_username(user_name, api_id, api_key, log)
+    except VeracodeLookupError:
+        return None, "error"
+
+    desired_roles = [{"role_name": r} for r in roles]
+    desired_teams = [{"team_id": team_id}]
+
+    if existing is None:
+        payload = {
+            "user_name": user_name,
+            "email_address": email_address,
+            "first_name": "GitHub",
+            "last_name": user_name[:64],
+            "active": True,
+            "ip_restricted": False,
+            "permissions": [{"permission_name": "apiUser"}],
+            "roles": desired_roles,
+            "teams": desired_teams,
+        }
+        try:
+            r = veracode_request("POST", "/api/authn/v2/users", api_id, api_key, json=payload)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            log(f"  [INFO] Service account create for '{user_name}' did not answer ({type(exc).__name__}) - checking if created")
+            r = None
+        if r is not None:
+            if r.status_code in (200, 201):
+                body = r.json() if r.content else {}
+                uid = body.get("user_id") if isinstance(body, dict) else None
+                if uid:
+                    return str(uid), "created"
+            elif r.status_code == 409:
+                log(f"  [INFO] Service account '{user_name}' already exists (409 conflict)")
+            elif r.status_code not in (502, 504):
+                log(f"  [ERROR] Failed to create service account '{user_name}': HTTP {r.status_code} - {_extract_veracode_error_message(r)}")
+                return None, "error"
+
+        for _ in range(3):
+            try:
+                found = _find_veracode_user_by_username(user_name, api_id, api_key, log)
+            except VeracodeLookupError:
+                return None, "error"
+            if found and found.get("user_id"):
+                return str(found["user_id"]), "created"
+            time.sleep(1)
+        log(f"  [ERROR] Service account '{user_name}' created/exists but not found after lookup")
+        return None, "error"
+
+    user_id = str(existing["user_id"])
+    detail = _get_veracode_user(user_id, api_id, api_key) or existing
+    current_roles = {
+        str(item.get("role_name"))
+        for item in (detail.get("roles") or [])
+        if isinstance(item, dict) and item.get("role_name")
+    }
+    current_teams = {
+        str(item.get("team_id"))
+        for item in (detail.get("teams") or [])
+        if isinstance(item, dict) and item.get("team_id")
+    }
+    is_active = bool(detail.get("active", True))
+    if is_active and current_roles == set(roles) and current_teams == {team_id}:
+        return user_id, "already_current"
+
+    update_payload = {
+        "active": True,
+        "roles": desired_roles,
+        "teams": desired_teams,
+    }
+    r = veracode_request(
+        "PUT",
+        f"/api/authn/v2/users/{quote(user_id)}",
+        api_id,
+        api_key,
+        params={"partial": "true"},
+        json=update_payload,
+    )
+    if r.status_code in (200, 204):
+        return user_id, "updated"
+    log(f"  [ERROR] Failed to update service account '{user_name}': HTTP {r.status_code} - {_extract_veracode_error_message(r)}")
+    return None, "error"
+
+
+_DEFAULT_SA_AUDIT_WARN_DAYS = 30
+_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def _parse_veracode_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    else:
+        s = _TZ_OFFSET_RE.sub(r"\1:\2", s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_veracode_user_credential_expiry(
+    user_id: str,
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> dict[str, Any]:
+    try:
+        r = veracode_request(
+            "GET",
+            f"/api/authn/v2/api_credentials/user_id/{quote(user_id)}",
+            api_id,
+            api_key,
+        )
+    except Exception as exc:
+        log(f"  [WARNING] Could not read credential expiry for user {user_id}: {type(exc).__name__}")
+        return {"status": "error", "expiration_ts": None, "days_remaining": None}
+    if r.status_code == 404:
+        return {"status": "no_credentials", "expiration_ts": None, "days_remaining": None}
+    if r.status_code != 200:
+        log(
+            f"  [WARNING] Credential expiry lookup for user {user_id} returned HTTP {r.status_code} - "
+            f"{_extract_veracode_error_message(r)}"
+        )
+        return {"status": "error", "expiration_ts": None, "days_remaining": None}
+    try:
+        body = r.json() if r.content else None
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return {"status": "no_credentials", "expiration_ts": None, "days_remaining": None}
+    raw_ts = body.get("expiration_ts") or body.get("expiration_date")
+    dt = _parse_veracode_timestamp(raw_ts)
+    if dt is None:
+        return {"status": "no_credentials", "expiration_ts": raw_ts, "days_remaining": None}
+    days_remaining = int((dt - datetime.now(timezone.utc)).total_seconds() // 86400)
+    return {
+        "status": "expired" if days_remaining < 0 else "active",
+        "expiration_ts": raw_ts,
+        "days_remaining": days_remaining,
+    }
+
+
+def verify_veracode_credentials(
+    sa_api_id: str,
+    sa_api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> bool:
+    for attempt in range(2):
+        try:
+            r = veracode_request("GET", "/api/authn/v2/users/self", sa_api_id, sa_api_key)
+        except Exception as exc:
+            log(f"  [ERROR] Generated credential smoke test failed: {type(exc).__name__}")
+            return False
+        if r.status_code in (200, 403):
+            return True
+        if r.status_code == 401 and attempt == 0:
+            time.sleep(2)
+            continue
+        log(f"  [ERROR] Generated credential smoke test rejected (HTTP {r.status_code})")
+        return False
+    return False
+
+
+def audit_veracode_service_account(
+    user_name: str,
+    team_name: str,
+    roles: tuple[str, ...],
+    warn_days: int,
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> dict[str, Any]:
+    try:
+        user = _find_veracode_user_by_username(user_name, api_id, api_key, log)
+    except VeracodeLookupError as exc:
+        return {"user_name": user_name, "team_name": team_name, "status": "error", "error": str(exc)}
+    if user is None:
+        return {
+            "user_name": user_name,
+            "team_name": team_name,
+            "status": "missing",
+            "expiration_ts": None,
+            "days_remaining": None,
+        }
+    user_id = str(user["user_id"])
+    detail = _get_veracode_user(user_id, api_id, api_key) or user
+    current_roles = {
+        str(item.get("role_name"))
+        for item in (detail.get("roles") or [])
+        if isinstance(item, dict) and item.get("role_name")
+    }
+    current_team_names = {
+        str(item.get("team_name"))
+        for item in (detail.get("teams") or [])
+        if isinstance(item, dict) and item.get("team_name")
+    }
+    is_active = bool(detail.get("active", True))
+    drift_reasons: list[str] = []
+    if not is_active:
+        drift_reasons.append("inactive")
+    if current_roles != set(roles):
+        drift_reasons.append("roles_mismatch")
+    if current_team_names and current_team_names != {team_name}:
+        drift_reasons.append("team_mismatch")
+
+    expiry = get_veracode_user_credential_expiry(user_id, api_id, api_key, log)
+    exp_status = expiry["status"]
+    days_remaining = expiry["days_remaining"]
+    if exp_status == "no_credentials":
+        status = "no_credentials"
+    elif exp_status == "expired":
+        status = "expired"
+    elif exp_status == "active" and days_remaining is not None and days_remaining <= warn_days:
+        status = "expiring"
+    elif exp_status == "error":
+        status = "expiry_check_error"
+    elif drift_reasons:
+        status = "drift"
+    else:
+        status = "ok"
+
+    result: dict[str, Any] = {
+        "user_name": user_name,
+        "user_id": user_id,
+        "team_name": team_name,
+        "status": status,
+        "expiration_ts": expiry["expiration_ts"],
+        "days_remaining": days_remaining,
+    }
+    if drift_reasons:
+        result["drift"] = drift_reasons
+    return result
+
+
+def generate_veracode_user_credentials(
+    user_id: str,
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> tuple[str, str] | None:
+    try:
+        r = veracode_request(
+            "POST",
+            f"/api/authn/v2/api_credentials/user_id/{quote(user_id)}",
+            api_id,
+            api_key,
+            json={},
+        )
+    except Exception as exc:
+        log(f"  [ERROR] generate_veracode_user_credentials: {type(exc).__name__}")
+        return None
+    if r.status_code not in (200, 201):
+        log(f"  [ERROR] Failed to generate API credentials for user {user_id}: HTTP {r.status_code} - {_extract_veracode_error_message(r)}")
+        return None
+    try:
+        body = r.json() if r.content else None
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        log(f"  [ERROR] API credential generation returned empty or non-JSON response for user {user_id}")
+        return None
+    new_api_id = body.get("api_id")
+    new_api_secret = body.get("api_secret")
+    if isinstance(new_api_id, str) and new_api_id and isinstance(new_api_secret, str) and new_api_secret:
+        return new_api_id, new_api_secret
+    log(f"  [ERROR] API credential response missing api_id/api_secret (keys: {sorted(body)})")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2214,28 +2622,29 @@ def set_veracode_secrets(
     api_base: str,
     org: str,
     github_token: str,
-    veracode_sa_api_id: str,
-    veracode_sa_api_key: str,
-    veracode_agent_token: str,
+    veracode_sa_api_id: str | None = None,
+    veracode_sa_api_key: str | None = None,
+    veracode_agent_token: str | None = None,
     log: Callable[[str], None] = tprint,
     key_info: tuple[str, str] | None = None,
     visibility: str = "selected",
 ) -> tuple[bool, dict[str, str]]:
-    """PUT the three org secrets. Pass key_info when the public key was
-    fetched up front (before rotating the agent token)."""
+    secrets_to_set: dict[str, str] = {}
+    if veracode_sa_api_id is not None and veracode_sa_api_key is not None:
+        secrets_to_set["VERACODE_API_ID"] = veracode_sa_api_id
+        secrets_to_set["VERACODE_API_KEY"] = veracode_sa_api_key
+    if veracode_agent_token is not None:
+        secrets_to_set["VERACODE_AGENT_TOKEN"] = veracode_agent_token
+    if not secrets_to_set:
+        return True, {}
     if key_info is None:
         key_info = get_org_public_key(api_base, org, github_token, log)
     if not key_info:
         log(f"  [{org}] Could not fetch org public key - skipping secrets")
-        return False, {s: "failed" for s in _VERACODE_SECRET_NAMES}
+        return False, {s: "failed" for s in secrets_to_set}
     key_id, public_key = key_info
     visibility_fields = _secret_visibility_fields(api_base, org, github_token, visibility, log)
 
-    secrets_to_set = {
-        "VERACODE_API_ID": veracode_sa_api_id,
-        "VERACODE_API_KEY": veracode_sa_api_key,
-        "VERACODE_AGENT_TOKEN": veracode_agent_token,
-    }
     results: dict[str, str] = {}
     for secret_name, secret_value in secrets_to_set.items():
         try:
@@ -2245,7 +2654,6 @@ def set_veracode_secrets(
                 **visibility_fields,
             }
             r = request("PUT", f"{api_base}/orgs/{org}/actions/secrets/{secret_name}", github_token, json=payload)
-            # 201/204 is GitHub's confirmation; no extra verification GET needed.
             ok = r.status_code in (201, 204)
             if not ok:
                 log(f"    [ERROR] Secret {secret_name} PUT failed: {r.status_code} {(r.text or '')[:200]}")
@@ -4086,12 +4494,14 @@ def get_app_client_id(api_base: str, app_slug: str, token: str) -> str:
     return str(client_id)
 
 
-def install_workflow_app(
+def install_enterprise_app(
     api_base: str,
     enterprise: str,
     org: str,
     token: str,
     client_id: str,
+    *,
+    app_label: str = APP_SLUG,
     repository_selection: str = "all",
     log: Callable[[str], None] = tprint,
 ) -> tuple[bool, dict[str, Any]]:
@@ -4108,9 +4518,9 @@ def install_workflow_app(
         inst_id = data.get("id")
         repo_sel = data.get("repository_selection", repository_selection)
         if status == "installed":
-            log(f"  [OK] Installed {APP_SLUG} (installation_id={inst_id}, repository_selection={repo_sel})")
+            log(f"  [OK] Installed {app_label} (installation_id={inst_id}, repository_selection={repo_sel})")
         else:
-            log(f"  [OK] {APP_SLUG} already installed (installation_id={inst_id})")
+            log(f"  [OK] {app_label} already installed (installation_id={inst_id})")
         return True, {
             "status": status,
             "installation_id": inst_id,
@@ -4123,11 +4533,32 @@ def install_workflow_app(
             err_msg = f"{err_msg} ({body['errors']})"
     except ValueError:
         err_msg = r.text[:200]
-    log(f"  [ERROR] Failed to install {APP_SLUG} (HTTP {r.status_code}): {err_msg}")
+    log(f"  [ERROR] Failed to install {app_label} (HTTP {r.status_code}): {err_msg}")
     return False, {
         "status": f"install_failed:{r.status_code}",
         "error": err_msg,
     }
+
+
+def install_workflow_app(
+    api_base: str,
+    enterprise: str,
+    org: str,
+    token: str,
+    client_id: str,
+    repository_selection: str = "all",
+    log: Callable[[str], None] = tprint,
+) -> tuple[bool, dict[str, Any]]:
+    return install_enterprise_app(
+        api_base,
+        enterprise,
+        org,
+        token,
+        client_id,
+        app_label=APP_SLUG,
+        repository_selection=repository_selection,
+        log=log,
+    )
 
 
 def check_app_installed(
@@ -4273,6 +4704,94 @@ def check_actions_allowlist(api_base: str, org: str, token: str) -> dict[str, An
         return {"status": "error", "missing": [], "detail": str(exc)[:120]}
 
 
+def fix_actions_allowlist(
+    api_base: str,
+    org: str,
+    token: str,
+    allow: dict[str, Any],
+    log: Callable[[str], None] = tprint,
+) -> tuple[bool, dict[str, Any]]:
+    status = allow.get("status")
+    actions_taken: list[str] = []
+
+    if status in ("local_only", "actions_disabled"):
+        updated = dict(allow)
+        updated["fix_action"] = f"not_auto_fixable:{status}"
+        return False, updated
+
+    current = dict(allow)
+    if current.get("status") == "repo_not_enabled":
+        r_repo = request("GET", f"{api_base}/repos/{org}/{INTEGRATION_REPO_NAME}", token)
+        if r_repo.status_code != 200:
+            updated = dict(current)
+            updated["fix_action"] = f"failed:repo_lookup_{r_repo.status_code}"
+            updated["error"] = f"cannot read '{INTEGRATION_REPO_NAME}' repo id (HTTP {r_repo.status_code})"
+            log(f"  [ERROR] Actions allowlist fix: {updated['error']}")
+            return False, updated
+        repo_id = (r_repo.json() or {}).get("id")
+        if not isinstance(repo_id, int):
+            updated = dict(current)
+            updated["fix_action"] = "failed:missing_repo_id"
+            updated["error"] = f"'{INTEGRATION_REPO_NAME}' repo response had no integer id"
+            return False, updated
+        r_enable = request("PUT", f"{api_base}/orgs/{org}/actions/permissions/repositories/{repo_id}", token)
+        if r_enable.status_code not in (200, 201, 204):
+            updated = dict(current)
+            updated["fix_action"] = f"failed:enable_repo_{r_enable.status_code}"
+            updated["error"] = f"PUT actions/permissions/repositories/{repo_id} returned HTTP {r_enable.status_code}"
+            log(f"  [ERROR] Actions allowlist fix: {updated['error']}")
+            return False, updated
+        actions_taken.append("enabled_veracode_repo")
+        log(f"  [OK] Enabled GitHub Actions on '{INTEGRATION_REPO_NAME}' repo")
+        current = check_actions_allowlist(api_base, org, token)
+
+    if current.get("status") == "selected_missing":
+        missing = list(current.get("missing") or [])
+        sr = request("GET", f"{api_base}/orgs/{org}/actions/permissions/selected-actions", token)
+        if sr.status_code != 200:
+            updated = dict(current)
+            updated["fix_action"] = f"failed:selected_get_{sr.status_code}"
+            updated["error"] = f"GET selected-actions returned HTTP {sr.status_code}"
+            log(f"  [ERROR] Actions allowlist fix: {updated['error']}")
+            return False, updated
+        body = sr.json() or {}
+        github_owned_allowed = bool(body.get("github_owned_allowed"))
+        verified_allowed = bool(body.get("verified_allowed"))
+        patterns = list(body.get("patterns_allowed") or [])
+        added: list[str] = []
+        for pat in missing:
+            if pat.startswith(_GITHUB_OWNED_PREFIX) and github_owned_allowed:
+                continue
+            if not _action_allowed(pat, patterns):
+                patterns.append(pat)
+                added.append(pat)
+        payload = {
+            "github_owned_allowed": github_owned_allowed,
+            "verified_allowed": verified_allowed,
+            "patterns_allowed": patterns,
+        }
+        pr = request("PUT", f"{api_base}/orgs/{org}/actions/permissions/selected-actions", token, json=payload)
+        if pr.status_code not in (200, 201, 204):
+            updated = dict(current)
+            updated["fix_action"] = f"failed:selected_put_{pr.status_code}"
+            updated["error"] = f"PUT selected-actions returned HTTP {pr.status_code}"
+            log(f"  [ERROR] Actions allowlist fix: {updated['error']}")
+            return False, updated
+        actions_taken.append(f"added_{len(added)}_patterns")
+        log(f"  [OK] Added {len(added)} Veracode pattern(s) to Actions selected-actions allowlist")
+        current = {
+            "status": "selected_ok",
+            "missing": [],
+            "detail": f"allowlisted {len(added)} missing required action(s)",
+        }
+
+    if actions_taken:
+        current["fix_action"] = "+".join(actions_taken)
+        ok = current.get("status") in ("all_allowed", "selected_ok")
+        return ok, current
+    return False, current
+
+
 # ---------------------------------------------------------------------------
 # Credential validation
 # ---------------------------------------------------------------------------
@@ -4343,20 +4862,26 @@ def required_app_permissions(
     sets_secrets: bool,
     creates_repo: bool,
     installs_app: bool = False,
+    installs_self: bool = False,
+    fixes_actions_allowlist: bool = False,
     enterprise_discovery: bool = False,
 ) -> dict[str, tuple[str, str]]:
     perms = {
         "contents": ("write", "veracode.yml and the veracode repo contents"),
-        "organization_administration": ("read", "Workflow App installation check, Actions policy"),
+        "organization_administration": (
+            "write" if fixes_actions_allowlist else "read",
+            "Workflow App installation check, Actions policy"
+            + (" (and --fix-actions-allowlist)" if fixes_actions_allowlist else ""),
+        ),
         "organization_secrets": ("write" if sets_secrets else "read", "org secrets"),
     }
     if writes_workflows:
         perms["workflows"] = ("write", "writing .github/workflows/* in the veracode repo")
     if creates_repo or writes_workflows:
         perms["administration"] = ("write", "creating the veracode repo, setting its default branch")
-    if installs_app:
+    if installs_app or installs_self:
         perms["enterprise_organization_installations"] = (
-            "write", f"installing {APP_SLUG} via the Enterprise Apps API",
+            "write", "installing GitHub Apps via the Enterprise Apps API",
         )
     elif enterprise_discovery:
         perms["enterprise_organization_installations"] = (
@@ -4418,19 +4943,12 @@ def validate_credentials(
     veracode_sa_api_id: str | None = None,
     veracode_sa_api_key: str | None = None,
     check_teams_api: bool = False,
+    check_users_api: bool = False,
+    sa_roles: tuple[str, ...] | None = None,
     required_scopes: dict[str, str] | None = None,
     app: GitHubAppAuth | None = None,
     required_app_permissions: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Fail fast on bad credentials before touching any org.
-
-    - VERACODE_API_*: SCA workspaces probe (check_veracode); with
-      check_teams_api (--create-teams) also the Identity API teams list,
-      which needs the Administrator role.
-    - VERACODE_SA_API_* (when given, i.e. --set-secrets): Identity API
-      users/self, so invalid credentials are not written into every org.
-    - Classic PAT scopes (X-OAuth-Scopes) vs required_scopes: warning only.
-    """
     errors: list[str] = []
     print("\n[VALIDATION] Checking credentials...")
 
@@ -4439,20 +4957,35 @@ def validate_credentials(
     else:
         _validate_github_token(api_base, token, required_scopes, errors)
 
-    if check_veracode and veracode_api_id and veracode_api_key:
-        _probe_veracode("Veracode credentials", "/srcclr/v3/workspaces",
-                        veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0})
+    if veracode_api_id and veracode_api_key:
+        if check_veracode:
+            _probe_veracode("Veracode credentials", "/srcclr/v3/workspaces",
+                            veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0})
         if check_teams_api:
             _probe_veracode(
                 "Veracode credentials (Identity API teams)", "/api/authn/v2/teams",
                 veracode_api_id, veracode_api_key, errors, params={"size": 1},
-                forbidden_msg="VERACODE_API_ID/KEY cannot list teams (HTTP 403): --create-teams "
-                              "needs an API account with the Administrator role",
+                forbidden_msg="VERACODE_API_ID/KEY cannot list teams (HTTP 403): --create-teams / "
+                              "--provision-service-accounts needs an Administrator or Admin API account",
             )
+        if check_users_api:
+            _probe_veracode(
+                "Veracode credentials (Identity API users)", "/api/authn/v2/users",
+                veracode_api_id, veracode_api_key, errors, params={"size": 1},
+                forbidden_msg="VERACODE_API_ID/KEY cannot list users (HTTP 403): "
+                              "--provision-service-accounts needs an Administrator or Admin API account",
+            )
+            if sa_roles and not errors:
+                available_roles = _list_veracode_roles(veracode_api_id, veracode_api_key)
+                if available_roles is not None:
+                    missing_roles = [r for r in sa_roles if r not in available_roles]
+                    if missing_roles:
+                        print(
+                            f"  [WARN] --sa-roles contains unrecognized role_name(s): {', '.join(missing_roles)} "
+                            f"(verify exact role_name values via GET /api/authn/v2/roles)"
+                        )
 
     if veracode_sa_api_id and veracode_sa_api_key:
-        # 401 = wrong id/key (fatal). A 403 only means this account's roles do
-        # not cover the probe, which says nothing about scan permissions.
         _probe_veracode("Veracode service account credentials (VERACODE_SA_API_*)",
                         "/api/authn/v2/users/self", veracode_sa_api_id, veracode_sa_api_key, errors,
                         forbidden_is_error=False)
@@ -4517,29 +5050,56 @@ def process_org(
         try:
             ctx.app.token(org)
         except AppAuthError as exc:
-            only_enterprise_actions = (
-                ctx.do_install_app
-                and not ctx.do_fix_repos
-                and not ctx.do_apply_repo
-                and not ctx.do_set_teams
-                and not ctx.do_update_yml
-                and not ctx.do_set_secrets
-            )
-            if only_enterprise_actions and isinstance(exc, AppNotInstalledError):
-                has_org_token = False
-            else:
-                status = "not_installed" if isinstance(exc, AppNotInstalledError) else "auth_failed"
-                entry["github_app_auth"] = {"status": status, "error": str(exc)}
-                buf.add(f"  [ERROR] {exc}")
-                with ctx.report_lock:
-                    append_report_entry(ctx.report_path, entry)
-                with ctx.stats_lock:
-                    ctx.stats.processed += 1
-                    ctx.stats.orgs_failed += 1
-                record_org_result(ctx, org, True, log=buf.add)
-                return
+            if ctx.do_install_self and isinstance(exc, AppNotInstalledError) and ctx.enterprise and ctx.self_client_id:
+                self_ok, self_details = install_enterprise_app(
+                    ctx.api_base,
+                    ctx.enterprise,
+                    org,
+                    ctx.enterprise_token(),
+                    ctx.self_client_id,
+                    app_label=ctx.self_app_slug or f"app:{ctx.app.app_id}",
+                    log=buf.add,
+                )
+                entry["self_app_install"] = {"installed": self_ok, **self_details}
+                if self_ok:
+                    ctx.app.register_installation(org, self_details.get("installation_id"))
+                    with ctx.stats_lock:
+                        ctx.stats.self_app_installed += 1
+                    try:
+                        ctx.app.token(org)
+                        exc = None
+                    except AppAuthError as retry_exc:
+                        exc = retry_exc
+                        entry["self_app_install"]["token_error"] = str(retry_exc)
+                else:
+                    with ctx.stats_lock:
+                        ctx.stats.self_app_install_failed += 1
+            if exc is not None:
+                only_enterprise_actions = (
+                    ctx.do_install_app
+                    and not ctx.do_install_self
+                    and not ctx.do_fix_repos
+                    and not ctx.do_apply_repo
+                    and not ctx.do_set_teams
+                    and not ctx.do_update_yml
+                    and not ctx.do_set_secrets
+                    and not ctx.do_fix_actions_allowlist
+                )
+                if only_enterprise_actions and isinstance(exc, AppNotInstalledError):
+                    has_org_token = False
+                else:
+                    status = "not_installed" if isinstance(exc, AppNotInstalledError) else "auth_failed"
+                    entry["github_app_auth"] = {"status": status, "error": str(exc)}
+                    buf.add(f"  [ERROR] {exc}")
+                    with ctx.report_lock:
+                        append_report_entry(ctx.report_path, entry)
+                    with ctx.stats_lock:
+                        ctx.stats.processed += 1
+                        ctx.stats.orgs_failed += 1
+                    record_org_result(ctx, org, True, log=buf.add)
+                    return
 
-    if ctx.do_set_teams or ctx.do_create_teams:
+    if ctx.do_set_teams or ctx.do_create_teams or ctx.do_provision_sa or ctx.do_audit_sa:
         if ctx.teams_mode == "auto":
             teams_value: str | None = org
         elif ctx.teams_mode == "hybrid":
@@ -4791,9 +5351,18 @@ def process_org(
     if has_org_token:
         try:
             allow = check_actions_allowlist(ctx.api_base, org, ctx.token_for(org))
+            blocking = ("local_only", "selected_missing", "actions_disabled", "repo_not_enabled")
+            if ctx.do_fix_actions_allowlist and allow.get("status") in blocking:
+                fixed_ok, allow = fix_actions_allowlist(
+                    ctx.api_base, org, ctx.token_for(org), allow, log=buf.add,
+                )
+                with ctx.stats_lock:
+                    if fixed_ok:
+                        ctx.stats.actions_fixed += 1
+                    elif str(allow.get("fix_action", "")).startswith("failed"):
+                        ctx.stats.actions_fix_failed += 1
             entry["actions_allowlist"] = allow
             status = allow["status"]
-            blocking = ("local_only", "selected_missing", "actions_disabled", "repo_not_enabled")
             with ctx.stats_lock:
                 if status in ("all_allowed", "selected_ok"):
                     ctx.stats.actions_allowed += 1
@@ -4865,45 +5434,274 @@ def process_org(
                         status = "partial"
                         ctx.stats.secrets_partial += 1
                 entry["secrets"] = {"status": status, "results": results}
+                if ctx.do_audit_sa and ctx.veracode_api_id and ctx.veracode_api_key:
+                    if not teams_value:
+                        entry["veracode_service_account"] = {"status": "skipped_no_team"}
+                    else:
+                        warn_days = (
+                            ctx.rotate_expiring_days
+                            if ctx.rotate_expiring_days is not None
+                            else _DEFAULT_SA_AUDIT_WARN_DAYS
+                        )
+                        sa_username = _render_sa_template(ctx.sa_username_template, org, teams_value)
+                        sa_audit = audit_veracode_service_account(
+                            sa_username,
+                            teams_value,
+                            ctx.sa_roles,
+                            warn_days,
+                            ctx.veracode_api_id,
+                            ctx.veracode_api_key,
+                            log=buf.add,
+                        )
+                        entry["veracode_service_account"] = sa_audit
+                        audit_status = sa_audit.get("status", "error")
+                        with ctx.stats_lock:
+                            if audit_status == "ok":
+                                ctx.stats.sa_already_current += 1
+                            elif audit_status in ("expiring", "expired", "no_credentials", "missing", "drift"):
+                                ctx.stats.sa_expiring += 1
+                            else:
+                                ctx.stats.sa_failed += 1
+                        if audit_status != "ok":
+                            days_str = "" if sa_audit.get("days_remaining") is None else str(sa_audit["days_remaining"])
+                            with ctx.rows_lock:
+                                ctx.expiring_sa_rows.append([
+                                    org,
+                                    sa_username,
+                                    teams_value,
+                                    audit_status,
+                                    str(sa_audit.get("expiration_ts") or ""),
+                                    days_str,
+                                ])
 
             elif ctx.do_set_secrets:
-                workspace_id = create_veracode_workspace(
-                    org, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
-                )
-                captured_workspace_id = workspace_id
-                if not workspace_id:
-                    entry["secrets"] = {"status": "error", "error": "Failed to create or find Veracode workspace"}
+                key_info = get_org_public_key(ctx.api_base, org, ctx.token_for(org), buf.add)
+                if not key_info:
+                    entry["secrets"] = {
+                        "status": "error",
+                        "error": "Could not fetch org Actions public key (admin:org?) - credentials not rotated",
+                    }
                     with ctx.stats_lock:
                         ctx.stats.secrets_fail += 1
                 else:
-                    # Fetch the org public key BEFORE rotating the agent token:
-                    # token:regenerate invalidates the live token, so it must only
-                    # run when the new one can actually be written as a secret.
-                    key_info = get_org_public_key(ctx.api_base, org, ctx.token_for(org), buf.add)
-                    agent_token = None if not key_info else create_veracode_agent_token(
-                        workspace_id, org, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
-                    )
-                    if not key_info:
-                        entry["secrets"] = {"status": "error", "error": "Could not fetch org Actions public key "
-                                            "(admin:org?) - agent token not rotated"}
-                        with ctx.stats_lock:
-                            ctx.stats.secrets_fail += 1
-                    elif not agent_token:
-                        entry["secrets"] = {"status": "error", "error": "Failed to generate agent token"}
-                        with ctx.stats_lock:
-                            ctx.stats.secrets_fail += 1
-                    else:
-                        ok, set_results = set_veracode_secrets(
-                            ctx.api_base, org, ctx.token_for(org),
-                            ctx.veracode_sa_api_id, ctx.veracode_sa_api_key, agent_token,
-                            log=buf.add, key_info=key_info, visibility=ctx.secret_visibility,
-                        )
-                        entry["secrets"] = {"status": "set" if ok else "partial", "results": set_results}
-                        with ctx.stats_lock:
-                            if ok:
-                                ctx.stats.secrets_success += 1
+                    sa_api_id = ctx.veracode_sa_api_id
+                    sa_api_key = ctx.veracode_sa_api_key
+                    sa_ready = True
+
+                    if ctx.do_provision_sa:
+                        if not teams_value:
+                            entry["veracode_service_account"] = {"action": "skipped_no_team"}
+                            entry["secrets"] = {"status": "skipped", "detail": "no team configured for org"}
+                            sa_ready = False
+                        else:
+                            sa_team_id = captured_team_id
+                            if not sa_team_id:
+                                try:
+                                    sa_team_id = _find_veracode_team_by_name(
+                                        teams_value, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                                    )
+                                except VeracodeLookupError:
+                                    sa_team_id = None
+                            if not sa_team_id:
+                                entry["veracode_service_account"] = {
+                                    "team_name": teams_value,
+                                    "action": "team_not_found",
+                                }
+                                entry["secrets"] = {
+                                    "status": "error",
+                                    "error": f"Veracode team '{teams_value}' not found - run with --create-teams",
+                                }
+                                with ctx.stats_lock:
+                                    ctx.stats.sa_failed += 1
+                                    ctx.stats.secrets_fail += 1
+                                sa_ready = False
                             else:
+                                sa_username = _render_sa_template(ctx.sa_username_template, org, teams_value)
+                                sa_email = _render_sa_template(ctx.sa_email_template or "", org, teams_value)
+                                sa_user_id, sa_action = ensure_veracode_service_account(
+                                    sa_username,
+                                    sa_email,
+                                    sa_team_id,
+                                    ctx.sa_roles,
+                                    ctx.veracode_api_id,
+                                    ctx.veracode_api_key,
+                                    log=buf.add,
+                                )
+                                if not sa_user_id:
+                                    entry["veracode_service_account"] = {
+                                        "user_name": sa_username,
+                                        "email": sa_email,
+                                        "team_name": teams_value,
+                                        "team_id": sa_team_id,
+                                        "action": "error",
+                                    }
+                                    entry["secrets"] = {
+                                        "status": "error",
+                                        "error": f"Failed to provision Veracode service account '{sa_username}'",
+                                    }
+                                    with ctx.stats_lock:
+                                        ctx.stats.sa_failed += 1
+                                        ctx.stats.secrets_fail += 1
+                                    sa_ready = False
+                    workspace_id: str | None = None
+                    if sa_ready and not ctx.do_skip_agent_token:
+                        workspace_id = create_veracode_workspace(
+                            org, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                        )
+                        captured_workspace_id = workspace_id
+                        if not workspace_id:
+                            entry["secrets"] = {
+                                "status": "error",
+                                "error": "Failed to create or find Veracode workspace",
+                            }
+                            with ctx.stats_lock:
                                 ctx.stats.secrets_fail += 1
+                            sa_ready = False
+
+                    should_rotate_sa = True
+                    sa_expiry_info: dict[str, Any] | None = None
+                    if sa_ready and ctx.do_provision_sa and ctx.rotate_expiring_days is not None and sa_action != "created":
+                        sa_expiry_info = get_veracode_user_credential_expiry(
+                            sa_user_id, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                        )
+                        days_rem = sa_expiry_info.get("days_remaining")
+                        if (
+                            sa_expiry_info.get("status") == "active"
+                            and days_rem is not None
+                            and days_rem > ctx.rotate_expiring_days
+                        ):
+                            should_rotate_sa = False
+
+                    if sa_ready and ctx.do_provision_sa and not should_rotate_sa:
+                        entry["veracode_service_account"] = {
+                            "user_name": sa_username,
+                            "email": sa_email,
+                            "user_id": sa_user_id,
+                            "team_name": teams_value,
+                            "team_id": sa_team_id,
+                            "roles": list(ctx.sa_roles),
+                            "action": sa_action,
+                            "credentials_generated": False,
+                            "credentials_action": "fresh_skipped",
+                            "expiration_ts": (sa_expiry_info or {}).get("expiration_ts"),
+                            "days_remaining": (sa_expiry_info or {}).get("days_remaining"),
+                        }
+                        with ctx.stats_lock:
+                            ctx.stats.sa_fresh_skipped += 1
+                            if sa_action == "updated":
+                                ctx.stats.sa_updated += 1
+                            else:
+                                ctx.stats.sa_already_current += 1
+                        sa_api_id = None
+                        sa_api_key = None
+                    elif sa_ready and ctx.do_provision_sa:
+                        generated = generate_veracode_user_credentials(
+                            sa_user_id, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                        )
+                        if not generated:
+                            entry["veracode_service_account"] = {
+                                "user_name": sa_username,
+                                "email": sa_email,
+                                "user_id": sa_user_id,
+                                "team_name": teams_value,
+                                "team_id": sa_team_id,
+                                "roles": list(ctx.sa_roles),
+                                "action": sa_action,
+                                "credentials_generated": False,
+                                "error": "Failed to generate API credentials",
+                            }
+                            entry["secrets"] = {
+                                "status": "error",
+                                "error": f"Failed to generate API credentials for '{sa_username}'",
+                            }
+                            with ctx.stats_lock:
+                                ctx.stats.sa_failed += 1
+                                ctx.stats.secrets_fail += 1
+                            sa_ready = False
+                        elif not verify_veracode_credentials(generated[0], generated[1], log=buf.add):
+                            entry["veracode_service_account"] = {
+                                "user_name": sa_username,
+                                "email": sa_email,
+                                "user_id": sa_user_id,
+                                "team_name": teams_value,
+                                "team_id": sa_team_id,
+                                "roles": list(ctx.sa_roles),
+                                "action": sa_action,
+                                "credentials_generated": True,
+                                "credentials_verified": False,
+                                "error": "Generated credentials failed smoke test (GET /api/authn/v2/users/self)",
+                            }
+                            entry["secrets"] = {
+                                "status": "error",
+                                "error": f"Generated credentials for '{sa_username}' failed verification - GitHub secrets not overwritten",
+                            }
+                            with ctx.stats_lock:
+                                ctx.stats.sa_failed += 1
+                                ctx.stats.secrets_fail += 1
+                            sa_ready = False
+                        else:
+                            sa_api_id, sa_api_key = generated
+                            entry["veracode_service_account"] = {
+                                "user_name": sa_username,
+                                "email": sa_email,
+                                "user_id": sa_user_id,
+                                "team_name": teams_value,
+                                "team_id": sa_team_id,
+                                "roles": list(ctx.sa_roles),
+                                "action": sa_action,
+                                "credentials_generated": True,
+                                "credentials_verified": True,
+                            }
+                            with ctx.stats_lock:
+                                ctx.stats.sa_rotated += 1
+                                if sa_action == "created":
+                                    ctx.stats.sa_created += 1
+                                elif sa_action == "updated":
+                                    ctx.stats.sa_updated += 1
+                                else:
+                                    ctx.stats.sa_already_current += 1
+
+                    if sa_ready:
+                        agent_token: str | None = None
+                        agent_ok = True
+                        need_agent_token = not ctx.do_skip_agent_token and workspace_id is not None
+                        if need_agent_token and ctx.do_provision_sa and not should_rotate_sa:
+                            existing_sec = check_veracode_secrets_status(ctx.api_base, org, ctx.token_for(org))
+                            if existing_sec.get("VERACODE_AGENT_TOKEN") == "exists":
+                                need_agent_token = False
+                        if need_agent_token and workspace_id:
+                            agent_token = create_veracode_agent_token(
+                                workspace_id, org, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                            )
+                            if not agent_token:
+                                entry["secrets"] = {
+                                    "status": "error",
+                                    "error": "Failed to generate agent token",
+                                }
+                                with ctx.stats_lock:
+                                    ctx.stats.secrets_fail += 1
+                                agent_ok = False
+                        if agent_ok:
+                            if sa_api_id is None and agent_token is None:
+                                entry["secrets"] = {"status": "skipped_fresh"}
+                            else:
+                                ok, set_results = set_veracode_secrets(
+                                    ctx.api_base,
+                                    org,
+                                    ctx.token_for(org),
+                                    sa_api_id,
+                                    sa_api_key,
+                                    agent_token,
+                                    log=buf.add,
+                                    key_info=key_info,
+                                    visibility=ctx.secret_visibility,
+                                )
+                                entry["secrets"] = {"status": "set" if ok else "partial", "results": set_results}
+                                with ctx.stats_lock:
+                                    if ok:
+                                        ctx.stats.secrets_success += 1
+                                    else:
+                                        ctx.stats.secrets_fail += 1
         except Exception as exc:
             entry["secrets"] = {"status": "error", "error": str(exc)}
             with ctx.stats_lock:
@@ -5038,16 +5836,26 @@ def process_org(
                 secrets_status = f"  Secrets: [WARN] ({ec} exist, {mc} missing)"
         elif sec_status == "set":
             secrets_status = "  Secrets: [OK]"
+        elif sec_status == "skipped_fresh":
+            secrets_status = "  Secrets: [OK] (fresh, rotation skipped)"
+        elif sec_status == "skipped":
+            secrets_status = "  Secrets: [SKIP] (no team)"
         elif sec_status == "error":
             secrets_status = "  Secrets: [FAIL] (error)"
         else:
             secrets_status = "  Secrets: [FAIL]"
 
+    sa_detail = ""
+    if (ctx.do_provision_sa or ctx.do_audit_sa) and "veracode_service_account" in entry:
+        sa_info = entry["veracode_service_account"]
+        sa_tag = sa_info.get("credentials_action") or sa_info.get("action") or sa_info.get("status") or "error"
+        sa_detail = f"  SA: [{sa_tag}]"
+
     prefix_part = f"  {repo_part}{teams_detail}{platform_team_detail}{link_detail}  " if repo_part else f"  {teams_detail.lstrip()}{platform_team_detail}{link_detail}"
     if prefix_part.strip():
-        buf.add(f"{prefix_part.rstrip()}  App: {app_status}{yml_status}{secrets_status}")
+        buf.add(f"{prefix_part.rstrip()}  App: {app_status}{yml_status}{sa_detail}{secrets_status}")
     else:
-        buf.add(f"  App: {app_status}{yml_status}{secrets_status}")
+        buf.add(f"  App: {app_status}{yml_status}{sa_detail}{secrets_status}")
 
 
 # ---------------------------------------------------------------------------
@@ -5066,9 +5874,18 @@ def main() -> None:
                     help=f"[apply] Install {APP_SLUG} on each org missing it via the GitHub Enterprise "
                          "Apps API. Requires GitHub App auth (GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY) "
                          "installed on the enterprise with 'Enterprise organization installations: write'.")
+    ap.add_argument("--install-self", action="store_true",
+                    help="[apply] Install this rollout GitHub App itself onto any target org where it is "
+                         "not installed yet via the Enterprise Apps API (repository_selection: all). "
+                         "Requires GitHub App auth installed on the enterprise with "
+                         "'Enterprise organization installations: write'.")
     ap.add_argument("--app-client-id", default=None, metavar="CLIENT_ID",
                     help=f"Override the GitHub App client_id for --install-app "
                          f"(default: resolved from GET /apps/{APP_SLUG}).")
+    ap.add_argument("--fix-actions-allowlist", action="store_true",
+                    help="[apply] Auto-fix org Actions policies blocking Veracode: merges missing required "
+                         "patterns into 'selected' allowlists and enables the 'veracode' repo when Actions "
+                         "is restricted to selected repos. Never weakens 'local_only' or 'actions_disabled'.")
 
     teams_group = ap.add_mutually_exclusive_group()
     teams_group.add_argument("--set-teams-auto", action="store_true",
@@ -5102,6 +5919,28 @@ def main() -> None:
     ap.add_argument("--set-secrets", action="store_true",
                     help="[apply] Set VERACODE_API_ID, VERACODE_API_KEY, VERACODE_AGENT_TOKEN. "
                          "Always overwrites - safe to re-run for credential rotation.")
+    ap.add_argument("--provision-service-accounts", action="store_true",
+                    help="[apply] With --set-secrets and a teams mode (--set-teams-*), create or update "
+                         "a per-org Veracode API service account assigned to the org's team, generate "
+                         "fresh HMAC credentials via the Identity API, and store them as VERACODE_API_ID "
+                         "and VERACODE_API_KEY (replaces VERACODE_SA_API_ID/KEY). Safe to re-run to rotate.")
+    ap.add_argument("--sa-email-template", default=env("VERACODE_SA_EMAIL_TEMPLATE"), metavar="TEMPLATE",
+                    help="Email template for --provision-service-accounts (supports {org} and {team}, "
+                         "e.g. 'appsec+veracode-{org}@company.com'). Also reads VERACODE_SA_EMAIL_TEMPLATE.")
+    ap.add_argument("--sa-username-template", default=_DEFAULT_SA_USERNAME_TEMPLATE, metavar="TEMPLATE",
+                    help=f"Username template for --provision-service-accounts "
+                         f"(default: '{_DEFAULT_SA_USERNAME_TEMPLATE}'; supports {{org}} and {{team}}).")
+    ap.add_argument("--sa-roles", default=",".join(_DEFAULT_SA_ROLES), metavar="ROLES",
+                    help=f"Comma-separated Veracode Identity API role_name values for provisioned "
+                         f"service accounts (default: {','.join(_DEFAULT_SA_ROLES)}).")
+    ap.add_argument("--skip-agent-token", action="store_true",
+                    help="[apply] With --set-secrets, write only VERACODE_API_ID and VERACODE_API_KEY "
+                         "and skip SCA workspace lookup and VERACODE_AGENT_TOKEN rotation.")
+    ap.add_argument("--rotate-expiring-days", type=int, default=None, metavar="DAYS",
+                    help="With --provision-service-accounts, only rotate credentials that are missing, "
+                         "expired, or expiring within DAYS days (skips fresh accounts). In --dry-run, "
+                         "audits service accounts and flags those expiring within DAYS in "
+                         "expiring_service_accounts.csv.")
     ap.add_argument("--secret-visibility", choices=SECRET_VISIBILITIES, default="selected",
                     help="Which repos can read the org secrets set by --set-secrets "
                          "(default: selected = only the org's 'veracode' repo; falls back to "
@@ -5197,18 +6036,32 @@ def main() -> None:
         sys.exit(1)
     do_apply_repo = bool(args.apply and args.import_repo)
     do_install_app = bool(args.apply and args.install_app)
+    do_install_self = bool(args.apply and args.install_self)
+    do_fix_actions_allowlist = bool(args.apply and args.fix_actions_allowlist)
     do_set_secrets = bool(args.apply and args.set_secrets)
+    do_provision_sa = bool(args.apply and args.provision_service_accounts)
+    do_skip_agent_token = bool(args.apply and args.skip_agent_token)
+    rotate_expiring_days: int | None = args.rotate_expiring_days
+    do_audit_sa = bool(args.dry_run and (args.provision_service_accounts or rotate_expiring_days is not None))
     do_set_teams = bool(args.apply and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_update_yml = bool(args.apply and args.update_veracode_yml is not None)
     do_create_teams = bool(args.apply and args.create_teams and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_link_teams = bool(args.apply and args.link_teams_to_workspaces and (args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid))
     do_fix_repos = bool(args.fix_repos)
 
-    if do_install_app and app is None:
+    if rotate_expiring_days is not None and rotate_expiring_days < 0:
+        print("ERROR: --rotate-expiring-days must be >= 0.", file=sys.stderr)
+        sys.exit(1)
+    if args.apply and rotate_expiring_days is not None and not do_provision_sa:
+        print("ERROR: --rotate-expiring-days in --apply mode requires --provision-service-accounts.", file=sys.stderr)
+        sys.exit(1)
+
+    if (do_install_app or do_install_self) and app is None:
+        flag_name = "--install-self" if do_install_self and not do_install_app else "--install-app"
         print(
-            "ERROR: --install-app requires GitHub App auth (GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY) "
+            f"ERROR: {flag_name} requires GitHub App auth (GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY) "
             "installed on the enterprise with 'Enterprise organization installations: write' permission. "
-            "PATs cannot install third-party apps.",
+            "PATs cannot install GitHub Apps.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -5262,32 +6115,74 @@ def main() -> None:
         if yml_source_label:
             print(f"[update-veracode-yml] Source: {yml_source_label}")
 
-    need_veracode_creds = do_set_secrets or do_create_teams or do_link_teams
-    veracode_api_id = env("VERACODE_API_ID") if need_veracode_creds else None
-    veracode_api_key = env("VERACODE_API_KEY") if need_veracode_creds else None
-    veracode_sa_api_id = env("VERACODE_SA_API_ID") if do_set_secrets else None
-    veracode_sa_api_key = env("VERACODE_SA_API_KEY") if do_set_secrets else None
+    sa_roles = tuple(r.strip() for r in (args.sa_roles or "").split(",") if r.strip())
+    sa_email_template = (args.sa_email_template or "").strip() or None
+    sa_username_template = (args.sa_username_template or "").strip() or _DEFAULT_SA_USERNAME_TEMPLATE
 
-    if do_set_secrets and (not veracode_api_id or not veracode_api_key):
-        print("ERROR: --set-secrets requires VERACODE_API_ID and VERACODE_API_KEY env vars.", file=sys.stderr)
+    if do_provision_sa:
+        if not do_set_secrets:
+            print("ERROR: --provision-service-accounts requires --set-secrets.", file=sys.stderr)
+            sys.exit(1)
+        if teams_mode == "none":
+            print("ERROR: --provision-service-accounts requires a teams mode (--set-teams-auto/-file/-hybrid).",
+                  file=sys.stderr)
+            sys.exit(1)
+        if not sa_email_template:
+            print("ERROR: --provision-service-accounts requires --sa-email-template "
+                  "(e.g. 'appsec+veracode-{org}@company.com') or VERACODE_SA_EMAIL_TEMPLATE.", file=sys.stderr)
+            sys.exit(1)
+        email_err = _validate_sa_template(sa_email_template, "--sa-email-template", require_email=True)
+        if email_err:
+            print(f"ERROR: {email_err}", file=sys.stderr)
+            sys.exit(1)
+        user_err = _validate_sa_template(sa_username_template, "--sa-username-template")
+        if user_err:
+            print(f"ERROR: {user_err}", file=sys.stderr)
+            sys.exit(1)
+        if not sa_roles:
+            print("ERROR: --sa-roles must contain at least one role name.", file=sys.stderr)
+            sys.exit(1)
+
+    if do_audit_sa:
+        if teams_mode == "none":
+            print("ERROR: Dry-run service account audit (--provision-service-accounts / --rotate-expiring-days) "
+                  "requires a teams mode (--set-teams-auto/-file/-hybrid).", file=sys.stderr)
+            sys.exit(1)
+        user_err = _validate_sa_template(sa_username_template, "--sa-username-template")
+        if user_err:
+            print(f"ERROR: {user_err}", file=sys.stderr)
+            sys.exit(1)
+        if not sa_roles:
+            print("ERROR: --sa-roles must contain at least one role name.", file=sys.stderr)
+            sys.exit(1)
+
+    need_veracode_admin = (
+        (do_set_secrets and not do_skip_agent_token)
+        or do_create_teams
+        or do_link_teams
+        or do_provision_sa
+        or do_audit_sa
+    )
+    need_veracode_sca = (do_set_secrets and not do_skip_agent_token) or do_link_teams
+    need_veracode_sa_env = do_set_secrets and not do_provision_sa
+    veracode_api_id = env("VERACODE_API_ID") if need_veracode_admin else None
+    veracode_api_key = env("VERACODE_API_KEY") if need_veracode_admin else None
+    veracode_sa_api_id = env("VERACODE_SA_API_ID") if need_veracode_sa_env else None
+    veracode_sa_api_key = env("VERACODE_SA_API_KEY") if need_veracode_sa_env else None
+
+    if need_veracode_admin and (not veracode_api_id or not veracode_api_key):
+        print("ERROR: Veracode API operations require VERACODE_API_ID and VERACODE_API_KEY env vars.", file=sys.stderr)
         sys.exit(1)
-    if do_set_secrets and (not veracode_sa_api_id or not veracode_sa_api_key):
-        print("ERROR: --set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY env vars.", file=sys.stderr)
-        sys.exit(1)
-    if do_create_teams and (not veracode_api_id or not veracode_api_key):
-        print("ERROR: --create-teams requires VERACODE_API_ID and VERACODE_API_KEY env vars "
-              "(human user account with Administrator role).", file=sys.stderr)
+    if need_veracode_sa_env and (not veracode_sa_api_id or not veracode_sa_api_key):
+        print("ERROR: --set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY env vars "
+              "(or pass --provision-service-accounts to generate per-org accounts).", file=sys.stderr)
         sys.exit(1)
     if args.apply and args.link_teams_to_workspaces and teams_mode == "none":
         print("ERROR: --link-teams-to-workspaces requires a teams mode "
               "(--set-teams-auto/-file/-hybrid).", file=sys.stderr)
         sys.exit(1)
-    if do_link_teams and (not veracode_api_id or not veracode_api_key):
-        print("ERROR: --link-teams-to-workspaces requires VERACODE_API_ID and "
-              "VERACODE_API_KEY env vars.", file=sys.stderr)
-        sys.exit(1)
 
-    if need_veracode_creds:
+    if need_veracode_admin or need_veracode_sa_env:
         try:
             import veracode_api_signing  # noqa: F401
         except ImportError:
@@ -5337,12 +6232,24 @@ def main() -> None:
             print("  Link teams->workspaces: YES (via Veracode SCA API)")
         if do_update_yml:
             print(f"  Update veracode.yml   : YES (source: {yml_source_label})")
+        if do_install_self:
+            ent_label = enterprise or "auto-detect from Enterprise App installation"
+            print(f"  Self-install App      : YES (via Enterprise Apps API, enterprise: {ent_label})")
         if do_install_app:
             ent_label = enterprise or "auto-detect from Enterprise App installation"
             print(f"  Install workflow app  : YES ({APP_SLUG} via Enterprise Apps API, enterprise: {ent_label})")
         else:
             print("  Install workflow app  : NO (--install-app)")
+        if do_fix_actions_allowlist:
+            print("  Fix Actions allowlist : YES (selected patterns + veracode repo enable)")
         print(f"  Set Veracode secrets  : {'YES' if do_set_secrets else 'NO (--set-secrets)'}")
+        if do_provision_sa:
+            print(f"    Service accounts    : YES (per-org via Identity API, username='{sa_username_template}', email='{sa_email_template}')")
+            print(f"    Service acct roles  : {', '.join(sa_roles)}")
+            if rotate_expiring_days is not None:
+                print(f"    Rotate threshold    : <= {rotate_expiring_days} day(s) remaining (skip fresh)")
+        if do_set_secrets and do_skip_agent_token:
+            print("    SCA agent token     : SKIPPED (--skip-agent-token)")
     elif do_fix_repos:
         print("  Fix existing repos    : DRY-RUN (audit only, no changes)")
         print("    - Check default branch (report only)")
@@ -5351,6 +6258,9 @@ def main() -> None:
             print("    - Check teams injection (report only)")
     else:
         print("  No changes will be made (use --apply to enable changes)")
+        if do_audit_sa:
+            warn_d = rotate_expiring_days if rotate_expiring_days is not None else _DEFAULT_SA_AUDIT_WARN_DAYS
+            print(f"  Audit service accts   : YES (username='{sa_username_template}', warn <= {warn_d} day(s))")
     print(f"  Workers               : {args.workers}{' (parallel)' if args.workers > 1 else ' (sequential)'}")
     print(f"{'=' * 60}")
 
@@ -5375,10 +6285,12 @@ def main() -> None:
         token=token,
         veracode_api_id=veracode_api_id,
         veracode_api_key=veracode_api_key,
-        check_veracode=do_set_secrets or do_create_teams or do_link_teams,
-        veracode_sa_api_id=veracode_sa_api_id if do_set_secrets else None,
-        veracode_sa_api_key=veracode_sa_api_key if do_set_secrets else None,
-        check_teams_api=do_create_teams,
+        check_veracode=need_veracode_sca,
+        veracode_sa_api_id=veracode_sa_api_id if need_veracode_sa_env else None,
+        veracode_sa_api_key=veracode_sa_api_key if need_veracode_sa_env else None,
+        check_teams_api=do_create_teams or do_provision_sa,
+        check_users_api=do_provision_sa or do_audit_sa,
+        sa_roles=sa_roles if (do_provision_sa or do_audit_sa) else None,
         required_scopes=required_github_scopes(
             enterprise=bool(args.enterprise),
             writes_workflows=bool(args.apply and (do_apply_repo or do_set_teams or do_fix_repos)),
@@ -5389,6 +6301,8 @@ def main() -> None:
             sets_secrets=do_set_secrets,
             creates_repo=do_apply_repo,
             installs_app=do_install_app,
+            installs_self=do_install_self,
+            fixes_actions_allowlist=do_fix_actions_allowlist,
             enterprise_discovery=bool(args.enterprise),
         ),
     )
@@ -5400,8 +6314,11 @@ def main() -> None:
         sys.exit(1)
 
     app_client_id: str | None = (args.app_client_id or "").strip() or None
-    if app is not None and (do_install_app or enterprise):
-        if do_install_app and not enterprise:
+    self_client_id: str | None = None
+    self_app_slug: str | None = None
+    need_enterprise_install = do_install_app or do_install_self
+    if app is not None and (need_enterprise_install or enterprise):
+        if need_enterprise_install and not enterprise:
             try:
                 detected_enterprises = app.installed_enterprises()
             except AppAuthError as exc:
@@ -5409,7 +6326,7 @@ def main() -> None:
                 sys.exit(1)
             if not detected_enterprises:
                 print(
-                    "\n[ERROR] --install-app requires the GitHub App to be installed on your enterprise account. "
+                    "\n[ERROR] --install-app / --install-self requires the GitHub App to be installed on your enterprise account. "
                     "No active Enterprise installation was found (install it on the enterprise and pass --enterprise SLUG if needed).",
                     file=sys.stderr,
                 )
@@ -5422,7 +6339,7 @@ def main() -> None:
                 )
                 sys.exit(1)
             enterprise = detected_enterprises[0]
-            print(f"[install-app] Detected enterprise from GitHub App installation: {enterprise}")
+            print(f"[enterprise-app] Detected enterprise from GitHub App installation: {enterprise}")
 
         assert enterprise is not None
         try:
@@ -5432,7 +6349,7 @@ def main() -> None:
             print(f"\n[ERROR] Enterprise GitHub App auth failed for '{enterprise}': {exc}", file=sys.stderr)
             sys.exit(1)
         print(f"  [OK] GitHub App enterprise installation valid (enterprise: {enterprise})")
-        needed_ent_level = "write" if do_install_app else "read"
+        needed_ent_level = "write" if need_enterprise_install else "read"
         granted_ent_level = ent_perms.get("enterprise_organization_installations", "")
         if _PERMISSION_LEVEL.get(granted_ent_level, 0) < _PERMISSION_LEVEL[needed_ent_level]:
             print(
@@ -5440,10 +6357,25 @@ def main() -> None:
                 f"(granted: {granted_ent_level or 'none'}) - enterprise app calls will fail"
             )
 
+        ent_tok = AppToken(ent_token_str, app, enterprise, enterprise=True)
+        if do_install_self:
+            app_info = app.app()
+            self_app_slug = app_info.get("slug") or f"app:{app.app_id}"
+            self_client_id = str(app_info.get("client_id") or "").strip() or None
+            if not self_client_id and app_info.get("slug"):
+                try:
+                    self_client_id = get_app_client_id(api_base, str(app_info["slug"]), ent_tok)
+                except RuntimeError as exc:
+                    print(f"\n[ERROR] Could not resolve client_id for rollout app '{self_app_slug}': {exc}", file=sys.stderr)
+                    sys.exit(1)
+            if not self_client_id:
+                print(f"\n[ERROR] GET /app did not return client_id for rollout app '{self_app_slug}'.", file=sys.stderr)
+                sys.exit(1)
+            print(f"[install-self] Rollout app: {self_app_slug} (client_id: {self_client_id}, enterprise: {enterprise})")
+
         if do_install_app:
             if not app_client_id:
                 try:
-                    ent_tok = AppToken(ent_token_str, app, enterprise, enterprise=True)
                     app_client_id = get_app_client_id(api_base, APP_SLUG, ent_tok)
                 except RuntimeError as exc:
                     print(
@@ -5489,8 +6421,16 @@ def main() -> None:
     checkpoint_file = outdir / "checkpoint.json"
     start_index = 0
     run_actions = [name for name, on in (
-        ("import-repo", do_apply_repo), ("install-app", do_install_app), ("set-secrets", do_set_secrets),
-        (f"set-teams-{teams_mode}", teams_mode != "none" and (do_set_teams or do_fix_repos)),
+        ("import-repo", do_apply_repo), ("install-self", do_install_self),
+        ("install-app", do_install_app), ("fix-actions-allowlist", do_fix_actions_allowlist),
+        ("set-secrets", do_set_secrets), ("provision-service-accounts", do_provision_sa),
+        ("audit-service-accounts", do_audit_sa),
+        ("skip-agent-token", do_set_secrets and do_skip_agent_token),
+        ("rotate-expiring-days=" + str(rotate_expiring_days), rotate_expiring_days is not None),
+        ("sa-username=" + sa_username_template, do_provision_sa or do_audit_sa),
+        ("sa-email=" + (sa_email_template or ""), do_provision_sa),
+        ("sa-roles=" + ",".join(sa_roles), do_provision_sa or do_audit_sa),
+        (f"set-teams-{teams_mode}", teams_mode != "none" and (do_set_teams or do_fix_repos or do_audit_sa)),
         ("team-prefix=" + args.team_prefix, bool(args.team_prefix)),
         ("skip-iac-rbac", bool(args.skip_iac_rbac)), ("update-veracode-yml", do_update_yml),
         ("create-teams", do_create_teams), ("link-teams-to-workspaces", do_link_teams),
@@ -5547,10 +6487,27 @@ def main() -> None:
                 print("  - Convert IaC/Secrets workflow to Veracode CLI with RBAC (--app-name --create-app --teams)")
         if do_update_yml:
             print(f"  - Push veracode.yml from {yml_source_label}")
+        if do_install_self:
+            print(f"  - Self-install rollout GitHub App ({self_app_slug}) on orgs missing it (enterprise: {enterprise})")
         if do_install_app:
             print(f"  - Install {APP_SLUG} on orgs missing it (enterprise: {enterprise})")
+        if do_fix_actions_allowlist:
+            print("  - Auto-fix selected Actions allowlists and enable 'veracode' repo for Actions")
         if do_set_secrets:
-            print("  - Set/overwrite Veracode org secrets")
+            if do_provision_sa:
+                rot_note = (
+                    f"rotating only keys expiring within {rotate_expiring_days} day(s)"
+                    if rotate_expiring_days is not None
+                    else "rotating credentials"
+                )
+                print(
+                    f"  - Provision/update per-org Veracode API service accounts ({sa_username_template}, "
+                    f"roles: {', '.join(sa_roles)}), {rot_note}"
+                )
+            if do_skip_agent_token:
+                print("  - Set/overwrite VERACODE_API_ID and VERACODE_API_KEY org secrets (skipping VERACODE_AGENT_TOKEN)")
+            else:
+                print("  - Set/overwrite Veracode org secrets (VERACODE_API_ID, VERACODE_API_KEY, VERACODE_AGENT_TOKEN)")
         print("\nType 'yes' to continue (anything else will cancel): ", end="")
         if input().strip().lower() != "yes":
             print("\n[CANCELLED] Operation cancelled by user.")
@@ -5589,8 +6546,19 @@ def main() -> None:
         stats=RunStats(total_orgs=total_orgs),
         app=app,
         do_install_app=do_install_app,
+        do_install_self=do_install_self,
+        do_fix_actions_allowlist=do_fix_actions_allowlist,
         enterprise=enterprise,
         app_client_id=app_client_id,
+        self_client_id=self_client_id,
+        self_app_slug=self_app_slug,
+        do_provision_sa=do_provision_sa,
+        do_audit_sa=do_audit_sa,
+        do_skip_agent_token=do_skip_agent_token,
+        rotate_expiring_days=rotate_expiring_days,
+        sa_email_template=sa_email_template,
+        sa_username_template=sa_username_template,
+        sa_roles=sa_roles,
     )
     # Seed from the checkpoint so a resumed run keeps the earlier runs' progress.
     ctx.checkpoint_meta = checkpoint_meta
@@ -5692,6 +6660,12 @@ def main() -> None:
     _write_or_merge_csv(outdir / "missing_workflow_app.csv", ["organization", "app_slug", "note"], ctx.missing_app_rows)
     _write_or_merge_csv(outdir / "manual_install_links.csv", ["organization", "install_link", "reason"], ctx.manual_links_rows)
     _write_or_merge_csv(outdir / "actions_allowlist_issues.csv", ["organization", "status", "missing_or_detail"], ctx.actions_allowlist_rows)
+    if do_audit_sa or ctx.expiring_sa_rows:
+        _write_or_merge_csv(
+            outdir / "expiring_service_accounts.csv",
+            ["organization", "user_name", "team_name", "status", "expiration_ts", "days_remaining"],
+            ctx.expiring_sa_rows,
+        )
 
     st = ctx.stats
     st.end_time = datetime.now()
@@ -5724,6 +6698,9 @@ def main() -> None:
             repo_pct = (st.repo_success / repo_total) * 100
             print(f"Veracode Repos  : {st.repo_success} success, {st.repo_fail} failed ({repo_pct:.1f}% success)")
 
+    if do_install_self and (st.self_app_installed or st.self_app_install_failed):
+        print(f"Self App Install: {st.self_app_installed} installed, {st.self_app_install_failed} failed")
+
     app_total = st.app_installed + st.app_missing
     if app_total > 0:
         installed_detail = f" ({st.app_newly_installed} newly installed)" if st.app_newly_installed else ""
@@ -5736,8 +6713,10 @@ def main() -> None:
 
     actions_total = st.actions_allowed + st.actions_missing + st.actions_no_permission
     if actions_total > 0:
+        fixed_suffix = f" ({st.actions_fixed} fixed)" if st.actions_fixed else ""
+        fix_fail_suffix = f", {st.actions_fix_failed} fix failed" if st.actions_fix_failed else ""
         np_suffix = "" if st.actions_no_permission == 0 else f", {st.actions_no_permission} unverifiable (no admin:org)"
-        print(f"Actions Allowlist: {st.actions_allowed} ok, {st.actions_missing} incomplete{np_suffix} "
+        print(f"Actions Allowlist: {st.actions_allowed} ok{fixed_suffix}, {st.actions_missing} incomplete{fix_fail_suffix}{np_suffix} "
               f"(see actions_allowlist_issues.csv)")
 
     if do_create_teams:
@@ -5759,6 +6738,24 @@ def main() -> None:
     if do_update_yml or (do_fix_repos and (st.yml_updated or st.yml_skipped or st.yml_failed)):
         yml_total = st.yml_updated + st.yml_skipped + st.yml_failed
         print(f"veracode.yml    : {st.yml_updated} updated, {st.yml_skipped} skipped, {st.yml_failed} failed (of {yml_total} orgs)")
+
+    if do_provision_sa:
+        sa_total = st.sa_created + st.sa_updated + st.sa_already_current + st.sa_failed
+        rot_detail = (
+            f" [{st.sa_rotated} rotated, {st.sa_fresh_skipped} fresh skipped]"
+            if rotate_expiring_days is not None
+            else ""
+        )
+        print(
+            f"Service Accounts: {st.sa_created} created, {st.sa_updated} updated, "
+            f"{st.sa_already_current} already current, {st.sa_failed} failed{rot_detail} (of {sa_total} orgs)"
+        )
+    elif do_audit_sa:
+        sa_total = st.sa_already_current + st.sa_expiring + st.sa_failed
+        print(
+            f"Service Accounts: {st.sa_already_current} ok, {st.sa_expiring} need attention/expiring, "
+            f"{st.sa_failed} error (of {sa_total} orgs; see expiring_service_accounts.csv)"
+        )
 
     if args.dry_run and st.secrets_checked > 0:
         suffix = "" if st.secrets_no_permission == 0 else " - add admin:org scope to check secrets"
@@ -5791,6 +6788,8 @@ def main() -> None:
     print(" - missing_workflow_app.csv")
     print(" - manual_install_links.csv")
     print(" - actions_allowlist_issues.csv")
+    if do_audit_sa or ctx.expiring_sa_rows:
+        print(" - expiring_service_accounts.csv")
 
     if ctx.missing_repo_rows or ctx.missing_app_rows:
         print(f"\n  Note: {len(ctx.missing_repo_rows)} org(s) have missing repos, "

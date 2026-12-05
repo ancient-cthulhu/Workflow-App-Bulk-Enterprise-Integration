@@ -1,0 +1,77 @@
+name: Veracode Enterprise Onboarding & Rotation
+
+on:
+  schedule:
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Audit only (no changes)"
+        type: boolean
+        default: true
+      rotate_expiring_days:
+        description: "Rotate service account keys expiring within N days"
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veracode-enterprise-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Veracode rollout and rotation
+        env:
+          GITHUB_APP_ID: ${{ secrets.VERACODE_ROLLOUT_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.VERACODE_ROLLOUT_APP_PRIVATE_KEY }}
+          VERACODE_API_ID: ${{ secrets.VERACODE_ADMIN_API_ID }}
+          VERACODE_API_KEY: ${{ secrets.VERACODE_ADMIN_API_KEY }}
+          VERACODE_SA_EMAIL_TEMPLATE: ${{ vars.VERACODE_SA_EMAIL_TEMPLATE }}
+          ENTERPRISE_SLUG: ${{ vars.GITHUB_ENTERPRISE }}
+          ROTATE_DAYS: ${{ inputs.rotate_expiring_days || '30' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python script.py --dry-run \
+              --enterprise "$ENTERPRISE_SLUG" \
+              --set-teams-auto \
+              --provision-service-accounts \
+              --rotate-expiring-days "$ROTATE_DAYS" \
+              --workers 3
+          else
+            python script.py --apply --yes \
+              --enterprise "$ENTERPRISE_SLUG" \
+              --install-self \
+              --import-repo \
+              --install-app \
+              --fix-actions-allowlist \
+              --set-teams-auto \
+              --create-teams \
+              --set-secrets \
+              --provision-service-accounts \
+              --rotate-expiring-days "$ROTATE_DAYS" \
+              --link-teams-to-workspaces \
+              --workers 3
+          fi
+
+      - name: Upload audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: veracode-maintenance-out-${{ github.run_number }}
+          path: out/
+          retention-days: 30
