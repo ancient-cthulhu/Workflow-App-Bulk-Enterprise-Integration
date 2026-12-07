@@ -5520,7 +5520,7 @@ def main() -> None:
             print("    - Check/fix default branch to 'main'")
             print("    - Add/update veracode.yml if missing")
             if teams_mode != "none":
-                print("    - Inject/update teams in workflow files")
+                print("    - " + ("Set teams in workflow files, replacing existing ones (--overwrite-teams)" if args.overwrite_teams else "Add teams to workflow files that have none (existing teams kept)"))
                 if not args.skip_iac_rbac:
                     print("    - Convert IaC/Secrets workflow to Veracode CLI with RBAC")
         else:
@@ -5693,7 +5693,7 @@ def main() -> None:
             print("  - Check and fix default branch to 'main' in veracode repos")
             print("  - Add/update veracode.yml where missing")
             if teams_mode != "none":
-                print("  - Inject/update teams in workflow files")
+                print("  - " + ("Set teams in workflow files, replacing existing ones (--overwrite-teams)" if args.overwrite_teams else "Add teams to workflow files that have none (existing teams kept)"))
         if do_apply_repo:
             print("  - Create and import veracode repos")
         if do_create_teams:
@@ -5701,7 +5701,7 @@ def main() -> None:
         if do_link_teams:
             print("  - Link teams to SCA workspaces on Veracode platform")
         if do_set_teams:
-            print("  - Inject/update teams parameters into workflows")
+            print("  - " + ("Set teams in workflow files, replacing existing ones (--overwrite-teams)" if args.overwrite_teams else "Add teams to workflow files that have none (existing teams kept)"))
             if not args.skip_iac_rbac:
                 print("  - Convert IaC/Secrets workflow to Veracode CLI with RBAC (--app-name --create-app --teams)")
         if do_update_yml:
