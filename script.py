@@ -481,6 +481,7 @@ class RunStats:
     yml_skipped: int = 0
     yml_failed: int = 0
     teams_updated: int = 0
+    teams_kept: int = 0
     teams_skipped: int = 0
     teams_failed: int = 0
     teams_created_on_platform: int = 0
@@ -2773,6 +2774,7 @@ class RepoHealthResult:
     veracode_yml_action: str = "not_checked"
     teams_action: str = "not_checked"
     teams_files: dict[str, str] = field(default_factory=dict)
+    teams_existing: dict[str, str] = field(default_factory=dict)
     reimport_action: str = "not_needed"
     needs_remediation: bool = False
 
@@ -2913,6 +2915,7 @@ def check_repo_health(
                 log=log,
                 include_iac_rbac=include_iac_rbac,
                 file_actions=result.teams_files,
+                existing_teams=result.teams_existing,
             )
             result.teams_action = teams_msg
             if not teams_ok and teams_msg not in ("no_workflow_files_found", "teams_already_current"):
@@ -5212,6 +5215,8 @@ def process_org(
             }
             if health.teams_files:
                 fix_entry["teams_files"] = health.teams_files
+            if health.teams_existing:
+                fix_entry["teams_existing"] = health.teams_existing
             entry["fix_repos"] = fix_entry
             with ctx.stats_lock:
                 ctx.stats.fix_repos_checked += 1
@@ -5231,6 +5236,8 @@ def process_org(
                 ta = health.teams_action
                 if ta.startswith("teams_updated"):
                     ctx.stats.teams_updated += 1
+                elif ta.startswith("teams_kept_existing"):
+                    ctx.stats.teams_kept += 1
                 elif ta == "teams_already_current":
                     ctx.stats.teams_skipped += 1
                 elif ta in ("no_workflow_files_found",):
@@ -5339,6 +5346,8 @@ def process_org(
                     if teams_ok:
                         if "updated" in teams_msg:
                             ctx.stats.teams_updated += 1
+                        elif teams_msg.startswith("teams_kept_existing"):
+                            ctx.stats.teams_kept += 1
                         else:
                             ctx.stats.teams_skipped += 1
                     else:
@@ -6798,9 +6807,10 @@ def main() -> None:
               f"{st.teams_link_already} already linked, "
               f"{st.teams_link_failed} failed (of {link_total} orgs)")
 
-    if do_set_teams or (do_fix_repos and (st.teams_updated or st.teams_skipped or st.teams_failed)):
-        teams_total = st.teams_updated + st.teams_skipped + st.teams_failed
-        print(f"Teams Injection : {st.teams_updated} updated, {st.teams_skipped} already current/skipped, {st.teams_failed} failed (of {teams_total} orgs)")
+    if do_set_teams or (do_fix_repos and (st.teams_updated or st.teams_kept or st.teams_skipped or st.teams_failed)):
+        teams_total = st.teams_updated + st.teams_kept + st.teams_skipped + st.teams_failed
+        print(f"Teams Injection : {st.teams_updated} updated, {st.teams_kept} kept existing, "
+              f"{st.teams_skipped} already current/skipped, {st.teams_failed} failed (of {teams_total} orgs)")
 
     if do_update_yml or (do_fix_repos and (st.yml_updated or st.yml_skipped or st.yml_failed)):
         yml_total = st.yml_updated + st.yml_skipped + st.yml_failed
