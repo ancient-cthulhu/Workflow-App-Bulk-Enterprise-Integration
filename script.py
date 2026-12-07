@@ -475,6 +475,7 @@ class RunStats:
     yml_skipped: int = 0
     yml_failed: int = 0
     teams_updated: int = 0
+    teams_kept: int = 0
     teams_skipped: int = 0
     teams_failed: int = 0
     teams_created_on_platform: int = 0
@@ -554,6 +555,7 @@ class RunContext:
     report_path: Path
     checkpoint_file: Path
     do_iac_rbac: bool = True
+    overwrite_teams: bool = False
     secret_visibility: str = "selected"
     do_fix_actions_allowlist: bool = False
     do_provision_sa: bool = False
@@ -2353,6 +2355,7 @@ class RepoHealthResult:
     veracode_yml_action: str = "not_checked"
     teams_action: str = "not_checked"
     teams_files: dict[str, str] = field(default_factory=dict)
+    teams_existing: dict[str, str] = field(default_factory=dict)
     reimport_action: str = "not_needed"
     needs_remediation: bool = False
 
@@ -2370,6 +2373,7 @@ def check_repo_health(
     cached_clone_dir: str | None = None,
     log: Callable[[str], None] = tprint,
     include_iac_rbac: bool = False,
+    overwrite_teams: bool = False,
 ) -> RepoHealthResult:
     result = RepoHealthResult(org=org)
 
@@ -2488,10 +2492,11 @@ def check_repo_health(
         if not dry_run:
             teams_ok, teams_msg = inject_teams_into_workflows(
                 api_base, org, repo, token, teams_value,
-                update_existing=True,
+                update_existing=overwrite_teams,
                 log=log,
                 include_iac_rbac=include_iac_rbac,
                 file_actions=result.teams_files,
+                existing_teams=result.teams_existing,
             )
             result.teams_action = teams_msg
             if not teams_ok and teams_msg not in ("no_workflow_files_found", "teams_already_current"):
@@ -2586,12 +2591,13 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
     linear, handles CRLF and `with:  # comment`, and never looks outside the
     step's own `with:` block (a `teams:` elsewhere is neither changed nor
     mistaken for this one). Returns (content, changed, action); action is
-    teams_updated, already_current, unrecognized_teams_value or
+    teams_updated, already_current, kept_existing (a different non-empty value
+    is left alone because update_existing is False), unrecognized_teams_value or
     uploadandscan_step_not_found.
     """
     eol = _CRLF if _CRLF in content else "\n"
     lines = content.splitlines(keepends=True)
-    found = changed = unrecognized = False
+    found = changed = unrecognized = kept = False
     i = 0
     while i < len(lines):
         if not _UAS_USES_RE.match(lines[i]):
@@ -2654,7 +2660,10 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
             if current is None:
                 unrecognized = True
                 continue
-        if current == teams_value or (current and not update_existing):
+        if current == teams_value:
+            continue
+        if current and not update_existing:
+            kept = True
             continue
         line_eol = _CRLF if lines[teams_idx].endswith(_CRLF) else eol
         lines[teams_idx:val_end] = [tm.group("prefix") + " " + _yaml_dq(teams_value) + comment + line_eol]
@@ -2664,7 +2673,29 @@ def _edit_uploadandscan_teams(content: str, teams_value: str, update_existing: b
         return "".join(lines), True, "teams_updated"
     if unrecognized:
         return content, False, "unrecognized_teams_value"
+    if kept:
+        return content, False, "kept_existing"
     return content, False, ("already_current" if found else "uploadandscan_step_not_found")
+
+
+def existing_workflow_teams(workflow_path: str, content: str) -> str:
+    """Teams already set in a workflow ("" if none): `teams` of the first
+    uploadandscan-action step, or VERACODE_TEAMS of the IaC RBAC step."""
+    ok, doc = _load_yaml(content)
+    if not ok:
+        return ""
+    for _, st in _iter_steps(doc):
+        if workflow_path == IAC_WORKFLOW_PATH:
+            env_ = st.get("env") if st.get("id") == "veracode_iac_scan" else None
+            value = env_.get("VERACODE_TEAMS") if isinstance(env_, dict) else None
+        else:
+            with_ = st.get("with") if _is_uas_step(st) else None
+            value = with_.get("teams") if isinstance(with_, dict) else None
+        if isinstance(value, list) and all(isinstance(x, str) for x in value):
+            value = ", ".join(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def _load_yaml(text: str) -> tuple[bool, Any]:
@@ -3071,18 +3102,20 @@ def _replace_iac_action_step(content: str, teams_value: str) -> tuple[str, bool]
     return before + block + sep + rest, True
 
 
-def _update_iac_teams_value(content: str, teams_value: str, update_existing: bool) -> tuple[str, bool]:
+def _update_iac_teams_value(content: str, teams_value: str, update_existing: bool) -> tuple[str, bool, bool]:
+    """(content, changed, kept): kept when a different non-empty value is left alone."""
     desired = normalize_teams_for_cli(teams_value)
-    changed = False
+    changed = kept = False
 
     def replacer(m: re.Match) -> str:
-        nonlocal changed
+        nonlocal changed, kept
         current, comment = _parse_inline_scalar(" " + m.group("value"))
         if current is None:
             current, comment = _yaml_scalar_value(m.group("value")), ""
         if current == desired:
             return m.group(0)
         if current and not update_existing:
+            kept = True
             return m.group(0)
         changed = True
         prefix = m.group("prefix")
@@ -3090,18 +3123,19 @@ def _update_iac_teams_value(content: str, teams_value: str, update_existing: boo
             prefix += " "
         return prefix + _yaml_dq(desired) + comment
 
-    return _IAC_TEAMS_LINE_RE.sub(replacer, content, count=1), changed
+    new_content = _IAC_TEAMS_LINE_RE.sub(replacer, content, count=1)
+    return new_content, changed, kept
 
 
 def apply_iac_rbac(content: str, teams_value: str, update_existing: bool = True) -> tuple[str, bool, str]:
     """Convert the IaC workflow to the CLI-with-RBAC step and/or set its teams.
 
     Returns (content, changed, action) where action is one of:
-    converted, teams_updated, already_current, action_step_not_found.
+    converted, teams_updated, already_current, kept_existing, action_step_not_found.
     """
     if _IAC_RBAC_MARKER in content:
-        new_content, changed = _update_iac_teams_value(content, teams_value, update_existing)
-        return new_content, changed, "teams_updated" if changed else "already_current"
+        new_content, changed, kept = _update_iac_teams_value(content, teams_value, update_existing)
+        return new_content, changed, "teams_updated" if changed else "kept_existing" if kept else "already_current"
     new_content, converted = _replace_iac_action_step(content, teams_value)
     if converted:
         return new_content, True, "converted"
@@ -3132,22 +3166,30 @@ def inject_teams_into_workflows(
     log: Callable[[str], None] = tprint,
     include_iac_rbac: bool = False,
     file_actions: dict[str, str] | None = None,
+    existing_teams: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Inject/update teams in the policy and sandbox scan workflows and, with
     include_iac_rbac, convert the IaC/Secrets workflow to the Veracode CLI with
     RBAC (--app-name/--create-app/--teams) and keep its teams in sync.
 
-    file_actions, when given, receives a per-file action for the report.
+    Without update_existing, a non-empty teams value already in a file is kept,
+    and a new IaC step takes the teams already in the policy (else sandbox) scan
+    workflow, so all scan types of a repo keep the same teams.
+
+    file_actions / existing_teams, when given, receive per-file actions and the
+    teams each file had before this run, for the report.
     """
     workflow_files = [
-        ".github/workflows/veracode-sandbox-scan.yml",
         ".github/workflows/veracode-policy-scan.yml",
+        ".github/workflows/veracode-sandbox-scan.yml",
     ]
     if include_iac_rbac:
         workflow_files.append(IAC_WORKFLOW_PATH)
     modified_count = 0
+    kept_count = 0
     failed_count = 0
     files_checked = 0
+    found_teams: dict[str, str] = {}
 
     def record(path: str, action: str) -> None:
         if file_actions is not None:
@@ -3170,10 +3212,18 @@ def inject_teams_into_workflows(
         file_data = r.json()
         sha = file_data.get("sha")
         raw_content = b64decode(file_data.get("content", "")).decode("utf-8")
+        found_teams[workflow_path] = existing_workflow_teams(workflow_path, raw_content)
+        if existing_teams is not None and found_teams[workflow_path]:
+            existing_teams[file_name] = found_teams[workflow_path]
+        file_teams = teams_value
+        if workflow_path == IAC_WORKFLOW_PATH and not update_existing:
+            file_teams = (found_teams.get(".github/workflows/veracode-policy-scan.yml")
+                          or found_teams.get(".github/workflows/veracode-sandbox-scan.yml")
+                          or teams_value)
 
         try:
             new_content, changed, action = _apply_teams_to_workflow(
-                workflow_path, raw_content, teams_value, update_existing,
+                workflow_path, raw_content, file_teams, update_existing,
             )
             if not changed:
                 if action == "action_step_not_found":
@@ -3186,6 +3236,10 @@ def inject_teams_into_workflows(
                 elif action == "unrecognized_teams_value":
                     log(f"  [{org}] {file_name}: existing 'teams' value is not a plain string or list - "
                         f"not changed, manual review needed.")
+                elif action == "kept_existing":
+                    kept_count += 1
+                    log(f"  [{org}] {file_name}: kept existing teams "
+                        f"'{found_teams[workflow_path]}' (--overwrite-teams replaces them)")
                 record(workflow_path, action)
                 continue
 
@@ -3215,11 +3269,13 @@ def inject_teams_into_workflows(
                 fresh_sha = r_refetch.json().get("sha")
                 fresh_content = b64decode(r_refetch.json().get("content", "")).decode("utf-8")
                 fresh_new, fresh_changed, fresh_action = _apply_teams_to_workflow(
-                    workflow_path, fresh_content, teams_value, update_existing,
+                    workflow_path, fresh_content, file_teams, update_existing,
                 )
                 if not fresh_changed:
                     if fresh_action == "invalid_yaml":
                         failed_count += 1
+                    elif fresh_action == "kept_existing":
+                        kept_count += 1
                     record(workflow_path, fresh_action)
                     continue
                 action = fresh_action
@@ -3231,8 +3287,9 @@ def inject_teams_into_workflows(
             modified_count += 1
             record(workflow_path, action)
             if action == "converted":
+                source = "" if file_teams == teams_value else ", from the policy/sandbox workflow"
                 log(f"  [{org}] {file_name}: converted to Veracode CLI with RBAC "
-                    f"(teams: {normalize_teams_for_cli(teams_value) or 'none'})")
+                    f"(teams: {normalize_teams_for_cli(file_teams) or 'none'}{source})")
         elif r.status_code == 409:
             failed_count += 1
             record(workflow_path, "failed:409")
@@ -3254,6 +3311,8 @@ def inject_teams_into_workflows(
         return False, f"failed_{failed_count}_files"
     if modified_count > 0:
         return True, f"teams_updated_{modified_count}_files"
+    if kept_count > 0:
+        return True, f"teams_kept_existing_{kept_count}_files"
     if files_checked == 0:
         return False, "no_workflow_files_found"
     return True, "teams_already_current"
@@ -4450,6 +4509,7 @@ def process_org(
                 cached_clone_dir=cached_clone_dir,
                 log=buf.add,
                 include_iac_rbac=ctx.do_iac_rbac,
+                overwrite_teams=ctx.overwrite_teams,
             )
             fix_entry: dict[str, Any] = {
                 "repo_exists": health.repo_exists,
@@ -4465,6 +4525,8 @@ def process_org(
             }
             if health.teams_files:
                 fix_entry["teams_files"] = health.teams_files
+            if health.teams_existing:
+                fix_entry["teams_existing"] = health.teams_existing
             entry["fix_repos"] = fix_entry
             with ctx.stats_lock:
                 ctx.stats.fix_repos_checked += 1
@@ -4484,6 +4546,8 @@ def process_org(
                 ta = health.teams_action
                 if ta.startswith("teams_updated"):
                     ctx.stats.teams_updated += 1
+                elif ta.startswith("teams_kept_existing"):
+                    ctx.stats.teams_kept += 1
                 elif ta == "teams_already_current":
                     ctx.stats.teams_skipped += 1
                 elif ta in ("no_workflow_files_found",):
@@ -4578,19 +4642,23 @@ def process_org(
                 not repo_is_empty(ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token)
             ):
                 file_actions: dict[str, str] = {}
+                existing: dict[str, str] = {}
                 teams_ok, teams_msg = inject_teams_into_workflows(
                     ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token, teams_value,
-                    update_existing=True,
+                    update_existing=ctx.overwrite_teams,
                     log=buf.add,
                     include_iac_rbac=ctx.do_iac_rbac,
                     file_actions=file_actions,
+                    existing_teams=existing,
                 )
                 entry["teams_injection"] = {"success": teams_ok, "action": teams_msg, "value": teams_value,
-                                            "files": file_actions}
+                                            "files": file_actions, "existing": existing}
                 with ctx.stats_lock:
                     if teams_ok:
                         if "updated" in teams_msg:
                             ctx.stats.teams_updated += 1
+                        elif teams_msg.startswith("teams_kept_existing"):
+                            ctx.stats.teams_kept += 1
                         else:
                             ctx.stats.teams_skipped += 1
                     else:
@@ -5159,6 +5227,11 @@ def main() -> None:
                     help="[apply] Create teams on the Veracode platform (Identity API) if they "
                          "do not already exist. Requires VERACODE_API_ID and VERACODE_API_KEY.")
 
+    ap.add_argument("--overwrite-teams", action="store_true",
+                    help="[apply] Replace teams already set in the scan workflows with the resolved "
+                         "value. By default a non-empty teams value is kept, and a newly converted "
+                         "IaC step takes the teams already in the policy (else sandbox) scan workflow.")
+
     ap.add_argument("--skip-iac-rbac", action="store_true",
                     help="[apply] Do not touch the IaC/Secrets workflow. By default, --set-teams-* "
                          "(and --fix-repos with a teams mode) replace the "
@@ -5465,6 +5538,7 @@ def main() -> None:
             if args.team_prefix:
                 print(f"    Team prefix         : '{args.team_prefix}'")
             print(f"    IaC/Secrets RBAC    : {'NO (--skip-iac-rbac)' if args.skip_iac_rbac else 'YES (Veracode CLI --app-name --create-app --teams)'}")
+            print(f"    Existing teams      : {'REPLACED (--overwrite-teams)' if args.overwrite_teams else 'kept'}")
         if do_create_teams:
             print("  Create platform teams : YES (via Veracode Identity API)")
         if do_link_teams:
@@ -5577,6 +5651,7 @@ def main() -> None:
         (f"set-teams-{teams_mode}", teams_mode != "none" and (do_set_teams or do_fix_repos or do_audit_sa)),
         ("team-prefix=" + args.team_prefix, bool(args.team_prefix)),
         ("skip-iac-rbac", bool(args.skip_iac_rbac)), ("update-veracode-yml", do_update_yml),
+        ("overwrite-teams", bool(args.overwrite_teams) and teams_mode != "none"),
         ("create-teams", do_create_teams), ("link-teams-to-workspaces", do_link_teams),
         ("fix-repos", do_fix_repos),
         ("secret-visibility=" + args.secret_visibility, do_set_secrets),
@@ -5682,6 +5757,7 @@ def main() -> None:
         report_path=report_path,
         checkpoint_file=checkpoint_file,
         do_iac_rbac=not args.skip_iac_rbac,
+        overwrite_teams=bool(args.overwrite_teams),
         secret_visibility=args.secret_visibility,
         do_fix_actions_allowlist=do_fix_actions_allowlist,
         do_provision_sa=do_provision_sa,
@@ -5856,9 +5932,10 @@ def main() -> None:
               f"{st.teams_link_already} already linked, "
               f"{st.teams_link_failed} failed (of {link_total} orgs)")
 
-    if do_set_teams or (do_fix_repos and (st.teams_updated or st.teams_skipped or st.teams_failed)):
-        teams_total = st.teams_updated + st.teams_skipped + st.teams_failed
-        print(f"Teams Injection : {st.teams_updated} updated, {st.teams_skipped} already current/skipped, {st.teams_failed} failed (of {teams_total} orgs)")
+    if do_set_teams or (do_fix_repos and (st.teams_updated or st.teams_kept or st.teams_skipped or st.teams_failed)):
+        teams_total = st.teams_updated + st.teams_kept + st.teams_skipped + st.teams_failed
+        print(f"Teams Injection : {st.teams_updated} updated, {st.teams_kept} kept existing, "
+              f"{st.teams_skipped} already current/skipped, {st.teams_failed} failed (of {teams_total} orgs)")
 
     if do_update_yml or (do_fix_repos and (st.yml_updated or st.yml_skipped or st.yml_failed)):
         yml_total = st.yml_updated + st.yml_skipped + st.yml_failed

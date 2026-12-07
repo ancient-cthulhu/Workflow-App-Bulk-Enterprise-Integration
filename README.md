@@ -173,6 +173,7 @@ At startup the script validates the PAT (and warns on missing scopes for the cho
 |`--set-teams-file FILE`|Team from `teams_map.csv`; blank rows get no team.|
 |`--set-teams-hybrid FILE`|Team from `teams_map.csv`; blank rows fall back to the org name.|
 |`--team-prefix PREFIX`|Prepend `PREFIX` to every resolved team (`gh-` + `acme-dev` = `gh-acme-dev`). Blank teams are unaffected.|
+|`--overwrite-teams`|Replace teams already set in the scan workflows with the resolved value. Without it they are kept. See [Existing teams](#existing-teams).|
 |`--skip-iac-rbac`|Leave the IaC/Secrets workflow unchanged. See [IaC/Secrets RBAC](#iacsecrets-rbac).|
 |`--create-teams`|Create the resolved team on Veracode if missing. **Ignored without a `--set-teams-*` flag.**|
 |`--set-secrets`|Set `VERACODE_API_ID`, `VERACODE_API_KEY`, and `VERACODE_AGENT_TOKEN` org secrets. Fetches the org public key first so a permission error never rotates live credentials.|
@@ -215,6 +216,14 @@ The resolved team value (mode, then `--team-prefix`) drives workflow injection, 
 - Columns: `org,teams`. Dry runs only create it **if missing**, so manual edits are preserved.
 - Lookup table only (not a scope filter): only orgs in the current run are processed.
 - Use **one team per org** when using `--create-teams`, `--link-teams-to-workspaces`, or `--provision-service-accounts`.
+
+### Existing teams
+
+Teams already set in an org's workflows are kept, so a rollout never changes who sees existing results:
+- A non-empty `teams:` in `veracode-policy-scan.yml` / `veracode-sandbox-scan.yml`, or `VERACODE_TEAMS` in a converted IaC workflow, is left as is (`kept_existing` in the report, with the old value under `teams_injection.existing`).
+- A newly converted IaC workflow takes the teams already in the policy scan workflow (else the sandbox one), so all scan types of a repo use the same teams. Only files without teams get the resolved value.
+- `--overwrite-teams` replaces every value with the resolved one (use it to move orgs to new teams).
+- Platform flags (`--create-teams`, `--link-teams-to-workspaces`, `--provision-service-accounts`) still use the resolved value, not the kept one. Check `teams_injection.existing` before combining them.
 
 ### Platform Team Creation (`--create-teams`)
 
@@ -290,7 +299,7 @@ python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml /pat
 |---|---|
 |Default branch|Sets `main`.|
 |`veracode.yml`|Adds if missing; with `--update-veracode-yml`, also replaces existing (backing up to `default-veracode.yml`).|
-|Teams (with `--set-teams-*`)|Injects/updates `teams:` and converts IaC workflow (unless `--skip-iac-rbac`).|
+|Teams (with `--set-teams-*`)|Injects `teams:` where none is set (existing values kept unless `--overwrite-teams`) and converts IaC workflow (unless `--skip-iac-rbac`).|
 |Broken import (no `main`, or both policy and sandbox workflows `404`)|Pushes upstream `main` without force, then runs the checks above. Diverged `main` is rejected (`failed:Push rejected ...`) and never overwritten.|
 
 -----
@@ -360,7 +369,9 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`workflow_app.status`|`already_installed`, `missing`, `suspended`, `error`|
 |`actions_allowlist.status`|`all_allowed`, `selected_ok`, `local_only`, `selected_missing`, `actions_disabled`, `repo_not_enabled`, `no_permission`, `error` (`fix_action` added when `--fix-actions-allowlist` runs)|
 |`veracode_team_platform.action`|`created`, `already_exists`, `error`|
-|`teams_injection.action`|`teams_updated_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
+|`teams_injection.action`|`teams_updated_<N>_files`, `teams_kept_existing_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
+|`teams_injection.files.<file>`|`converted` (IaC), `teams_updated`, `kept_existing`, `already_current`, `not_found`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value`, `invalid_yaml`, `failed:<status>`, `error:<msg>`|
+|`teams_injection.existing`|Teams each file had before the run (files without teams omitted).|
 |`veracode_service_account.action` / `.status`|Apply: `created`, `updated`, `already_current`, `skipped_no_team`, `team_not_found`, `error` (`credentials_action: fresh_skipped` when skipped by `--rotate-expiring-days`). Dry run: `ok`, `expiring`, `expired`, `no_credentials`, `missing`, `drift`, `error`|
 |`secrets.status`|Apply: `set`, `partial`, `skipped_fresh`, `skipped`, `error`. Dry run: `all_exist`, `all_missing`, `partial`, `no_permission`|
 |`veracode_team_workspace_link.action`|`linked`, `already_linked`, `workspace_not_found`, `team_not_found`, `error`|
