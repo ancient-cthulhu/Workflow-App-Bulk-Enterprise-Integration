@@ -2103,7 +2103,7 @@ def _extract_veracode_error_message(r: requests.Response) -> str:
 def ensure_veracode_service_account(
     user_name: str,
     email_address: str,
-    team_id: str,
+    team_id: str | list[str],
     roles: tuple[str, ...],
     api_id: str,
     api_key: str,
@@ -2115,7 +2115,8 @@ def ensure_veracode_service_account(
         return None, "error"
 
     desired_roles = [{"role_name": r} for r in roles]
-    desired_teams = [{"team_id": team_id}]
+    team_ids = [team_id] if isinstance(team_id, str) else list(team_id)
+    desired_teams = [{"team_id": t} for t in team_ids]
 
     if existing is None:
         payload = {
@@ -2170,7 +2171,7 @@ def ensure_veracode_service_account(
         if isinstance(item, dict) and item.get("team_id")
     }
     is_active = bool(detail.get("active", True))
-    if is_active and current_roles == set(roles) and current_teams == {team_id}:
+    if is_active and current_roles == set(roles) and current_teams == set(team_ids):
         return user_id, "already_current"
 
     update_payload = {
@@ -2315,7 +2316,7 @@ def audit_veracode_service_account(
         drift_reasons.append("inactive")
     if current_roles != set(roles):
         drift_reasons.append("roles_mismatch")
-    if current_team_names and current_team_names != {team_name}:
+    if current_team_names and current_team_names != set(normalize_teams_for_cli(team_name).split(",")):
         drift_reasons.append("team_mismatch")
 
     expiry = get_veracode_user_credential_expiry(user_id, api_id, api_key, log)
@@ -3112,6 +3113,23 @@ def existing_workflow_teams(workflow_path: str, content: str) -> str:
             value = ", ".join(value)
         if isinstance(value, str) and value.strip():
             return value.strip()
+    return ""
+
+
+def read_existing_org_teams(api_base: str, org: str, token: str) -> str:
+    """Teams set in the org's policy (else sandbox) scan workflow on main; "" when none,
+    unreadable, or a ${{ }} expression (can't be resolved to platform teams)."""
+    for path in (".github/workflows/veracode-policy-scan.yml", ".github/workflows/veracode-sandbox-scan.yml"):
+        try:
+            r = request("GET", f"{api_base}/repos/{org}/{INTEGRATION_REPO_NAME}/contents/{path}", token,
+                        params={"ref": "main"})
+            if r.status_code != 200:
+                continue
+            teams = existing_workflow_teams(path, b64decode(r.json().get("content", "")).decode("utf-8"))
+        except Exception:
+            continue
+        if teams and "${{" not in teams:
+            return teams
     return ""
 
 
@@ -5168,6 +5186,15 @@ def process_org(
     else:
         teams_value = None
 
+    # Teams already in the org's workflows win for platform steps unless --overwrite-teams.
+    existing_org_teams = ""
+    if teams_value and not ctx.overwrite_teams and (ctx.do_create_teams or ctx.do_provision_sa or ctx.do_audit_sa):
+        existing_org_teams = read_existing_org_teams(ctx.api_base, org, ctx.token_for(org))
+        if existing_org_teams:
+            buf.add(f"  Existing workflow teams '{existing_org_teams}': used for the service account; "
+                    f"team '{teams_value}' not created")
+    platform_teams = existing_org_teams or teams_value
+
     # IDs captured during this run so the team<->workspace link step can reuse
     # them instead of re-resolving by name.
     captured_team_id: str | None = None
@@ -5293,7 +5320,10 @@ def process_org(
             buf.add(f"  Repo error: {str(exc)[:80]}")
 
     # --- Veracode platform team creation (Identity API) -----------------------
-    if ctx.do_create_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
+    if ctx.do_create_teams and existing_org_teams:
+        entry["veracode_team_platform"] = {"team_name": teams_value, "team_id": None,
+                                           "action": "skipped_existing_teams", "existing": existing_org_teams}
+    elif ctx.do_create_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
         try:
             team_id, team_action = ensure_veracode_team(
                 teams_value, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
@@ -5512,7 +5542,7 @@ def process_org(
                         sa_username = _render_sa_template(ctx.sa_username_template, org, teams_value)
                         sa_audit = audit_veracode_service_account(
                             sa_username,
-                            teams_value,
+                            platform_teams,
                             ctx.sa_roles,
                             warn_days,
                             ctx.veracode_api_id,
@@ -5534,7 +5564,7 @@ def process_org(
                                 ctx.expiring_sa_rows.append([
                                     org,
                                     sa_username,
-                                    teams_value,
+                                    platform_teams,
                                     audit_status,
                                     str(sa_audit.get("expiration_ts") or ""),
                                     days_str,
@@ -5560,22 +5590,30 @@ def process_org(
                             entry["secrets"] = {"status": "skipped", "detail": "no team configured for org"}
                             sa_ready = False
                         else:
-                            sa_team_id = captured_team_id
+                            sa_team_id: str | list[str] | None = None if existing_org_teams else captured_team_id
                             if not sa_team_id:
-                                try:
-                                    sa_team_id = _find_veracode_team_by_name(
-                                        teams_value, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
-                                    )
-                                except VeracodeLookupError:
-                                    sa_team_id = None
+                                ids: list[str] = []
+                                for name in normalize_teams_for_cli(platform_teams).split(","):
+                                    try:
+                                        tid = _find_veracode_team_by_name(
+                                            name, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                                        )
+                                    except VeracodeLookupError:
+                                        tid = None
+                                    if not tid:
+                                        ids = []
+                                        break
+                                    ids.append(tid)
+                                sa_team_id = (ids[0] if len(ids) == 1 else ids) or None
                             if not sa_team_id:
                                 entry["veracode_service_account"] = {
-                                    "team_name": teams_value,
+                                    "team_name": platform_teams,
                                     "action": "team_not_found",
                                 }
+                                hint = "" if existing_org_teams else " - run with --create-teams"
                                 entry["secrets"] = {
                                     "status": "error",
-                                    "error": f"Veracode team '{teams_value}' not found - run with --create-teams",
+                                    "error": f"Veracode team(s) '{platform_teams}' not found{hint}",
                                 }
                                 with ctx.stats_lock:
                                     ctx.stats.sa_failed += 1
@@ -5597,7 +5635,7 @@ def process_org(
                                     entry["veracode_service_account"] = {
                                         "user_name": sa_username,
                                         "email": sa_email,
-                                        "team_name": teams_value,
+                                        "team_name": platform_teams,
                                         "team_id": sa_team_id,
                                         "action": "error",
                                     }
@@ -5643,7 +5681,7 @@ def process_org(
                             "user_name": sa_username,
                             "email": sa_email,
                             "user_id": sa_user_id,
-                            "team_name": teams_value,
+                            "team_name": platform_teams,
                             "team_id": sa_team_id,
                             "roles": list(ctx.sa_roles),
                             "action": sa_action,
@@ -5669,7 +5707,7 @@ def process_org(
                                 "user_name": sa_username,
                                 "email": sa_email,
                                 "user_id": sa_user_id,
-                                "team_name": teams_value,
+                                "team_name": platform_teams,
                                 "team_id": sa_team_id,
                                 "roles": list(ctx.sa_roles),
                                 "action": sa_action,
@@ -5689,7 +5727,7 @@ def process_org(
                                 "user_name": sa_username,
                                 "email": sa_email,
                                 "user_id": sa_user_id,
-                                "team_name": teams_value,
+                                "team_name": platform_teams,
                                 "team_id": sa_team_id,
                                 "roles": list(ctx.sa_roles),
                                 "action": sa_action,
@@ -5711,7 +5749,7 @@ def process_org(
                                 "user_name": sa_username,
                                 "email": sa_email,
                                 "user_id": sa_user_id,
-                                "team_name": teams_value,
+                                "team_name": platform_teams,
                                 "team_id": sa_team_id,
                                 "roles": list(ctx.sa_roles),
                                 "action": sa_action,

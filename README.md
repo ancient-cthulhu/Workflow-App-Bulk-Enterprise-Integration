@@ -295,7 +295,7 @@ Teams already set in an org's workflows are kept, so a rollout never changes who
 - A non-empty `teams:` in `veracode-policy-scan.yml` / `veracode-sandbox-scan.yml`, or `VERACODE_TEAMS` in a converted IaC workflow, is left as is (`kept_existing` in the report, with the old value under `teams_injection.existing`).
 - A newly converted IaC workflow takes the teams already in the policy scan workflow (else the sandbox one), so all scan types of a repo use the same teams. Only files without teams get the resolved value.
 - `--overwrite-teams` replaces every value with the resolved one (use it to move orgs to new teams).
-- Platform flags (`--create-teams`, `--link-teams-to-workspaces`, `--provision-service-accounts`) still use the resolved value, not the kept one. Check `teams_injection.existing` before combining them.
+- When the policy (else sandbox) workflow already has teams, `--create-teams` does not create the org-named team (`skipped_existing_teams`) and `--provision-service-accounts` puts the account in those existing team(s), which must exist on the platform. Orgs without teams get the resolved team (created with `--create-teams`). `--link-teams-to-workspaces` still uses the resolved value.
 
 ### Platform Team Creation (`--create-teams`)
 
