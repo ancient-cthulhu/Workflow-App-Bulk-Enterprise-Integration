@@ -250,7 +250,7 @@ If orgs enforce SAML SSO, authorize the token per org (`Settings > Developer set
 |`--create-teams`|Create the resolved team on Veracode if missing. **Ignored without a `--set-teams-*` flag.**|
 |`--set-secrets`|Set `VERACODE_API_ID`, `VERACODE_API_KEY`, and `VERACODE_AGENT_TOKEN` org secrets. Fetches the org public key first so a permission error never rotates live credentials.|
 |`--provision-service-accounts`|With `--set-secrets` and `--set-teams-*`, creates/updates a per-org team-scoped Veracode API user, generates and verifies fresh HMAC creds, and writes them instead of `VERACODE_SA_API_*`.|
-|`--sa-email-template TEMPLATE`|Email template for `--provision-service-accounts` (`{org}` and `{team}` placeholders; also reads `VERACODE_SA_EMAIL_TEMPLATE`).|
+|`--sa-email-template TEMPLATE`|Email for `--provision-service-accounts`: one address shared by every account, or a template with `{org}`/`{team}` (also reads `VERACODE_SA_EMAIL_TEMPLATE`).|
 |`--sa-username-template TEMPLATE`|Username template for `--provision-service-accounts` (default: `sa-gh-{org}`; supports `{org}` and `{team}`).|
 |`--sa-roles ROLES`|Comma-separated Veracode Identity API `role_name` values for provisioned service accounts (default: `uploadapi,apisubmitanyscan,resultsapi`).|
 |`--rotate-expiring-days N`|With `--apply --provision-service-accounts`, rotates only missing, expired, or expiring keys (`<= N` days left), skipping fresh orgs and existing agent tokens. With `--dry-run`, audits SAs into `expiring_service_accounts.csv`.|
@@ -305,7 +305,7 @@ Searches `/api/authn/v2/teams` for an exact name match and creates the team if m
 
 Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns it to the org's resolved team, generates fresh HMAC credentials (`POST /api/authn/v2/api_credentials/user_id/{user_id}`), smoke-tests them (`GET /api/authn/v2/users/self`), and encrypts them straight into `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets (never written to disk or reports).
 
-- **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template` (e.g. `appsec+veracode-{org}@company.com`); Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
+- **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template`: one shared address (Veracode allows the same email on several users; usernames stay unique) or a template such as `appsec+veracode-{org}@company.com`; Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
 - **Roles:** Defaults to `uploadapi,apisubmitanyscan,resultsapi` (`--sa-roles`), scoped strictly to the org's team (no `noteamrestrictionapi`). Startup validation checks these against `GET /api/authn/v2/roles` and warns on mismatches.
 - **Expiration-aware rotation & dry-run audit:** Pass `--rotate-expiring-days 30` to inspect `GET /api/authn/v2/api_credentials/user_id/{user_id}` (`expiration_ts`) and rotate only missing, expired, or expiring keys (fresh orgs with existing secrets are untouched). In `--dry-run`, `--provision-service-accounts` or `--rotate-expiring-days N` writes `out/expiring_service_accounts.csv`.
 
@@ -468,7 +468,7 @@ Add `--api-base https://HOST/api/v3 --web-base https://HOST` (or set `GITHUB_API
 |`--install-app` / `--install-self requires GitHub App auth`|PATs cannot install GitHub Apps; configure an [enterprise-owned GitHub App](#github-enterprise-app-setup).|
 |`--set-secrets requires pynacl`|`pip install pynacl`|
 |`--set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY`|Export the shared service account pair, or pass `--provision-service-accounts --sa-email-template "..."`.|
-|`--provision-service-accounts requires ...`|Pass `--set-secrets`, a `--set-teams-*` flag, and `--sa-email-template` with `{org}` or `{team}`.|
+|`--provision-service-accounts requires ...`|Pass `--set-secrets`, a `--set-teams-*` flag, and `--sa-email-template`.|
 |`Failed to generate API credentials` / `Generated credentials failed smoke test`|Verify `VERACODE_API_ID`/`KEY` has Administrator or Admin API role, check role names (`GET /api/authn/v2/roles`), and test on 1 pilot org first.|
 |`--link-teams-to-workspaces requires a teams mode`|Add a `--set-teams-*` flag.|
 |No teams created although `--create-teams` was set|Add a `--set-teams-*` flag; without one `--create-teams` is ignored.|

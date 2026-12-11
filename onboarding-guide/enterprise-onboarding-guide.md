@@ -23,7 +23,7 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 |Enterprise GitHub App *(recommended)*|Owned by and installed on your enterprise (see [GitHub Enterprise App Setup](../README.md#github-enterprise-app-setup)). Unlocks `--enterprise` discovery, `--install-self`, `--install-app`, and `--fix-actions-allowlist` with no PAT SAML SSO gaps.|`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`|
 |GitHub PAT *(fallback)*|Classic PAT with `read:enterprise`, `admin:org`, `repo`, `workflow`, SSO-authorized per org. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (required for SCA workspaces and agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
-|Per-org service account email *(recommended)*|Email template with `{org}` or `{team}` (e.g. `appsec+veracode-{org}@company.com`). Veracode sends a welcome email per new account — add a mail filter on `to:appsec+veracode-`.|`VERACODE_SA_EMAIL_TEMPLATE`|
+|Per-org service account email *(recommended)*|One shared address, or a template with `{org}`/`{team}` (e.g. `appsec+veracode-{org}@company.com`). Veracode sends a welcome email per new account — add a mail filter on `to:appsec+veracode-`.|`VERACODE_SA_EMAIL_TEMPLATE`|
 |Shared SA *(optional alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`).|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
 |Python & Git|Python 3.9+ and `git` (>= 2.31) on `PATH` with outbound access to `github.com`|-|
 
