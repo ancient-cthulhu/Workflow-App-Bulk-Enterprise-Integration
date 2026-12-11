@@ -1623,8 +1623,6 @@ def _validate_sa_template(template: str, label: str, *, require_email: bool = Fa
     if require_email:
         if "@" not in template or template.startswith("@") or template.endswith("@"):
             return f"{label} must be a valid email template (e.g. 'appsec+veracode-{{org}}@company.com')"
-        if not fields:
-            return f"{label} must include {{org}} or {{team}} so each service account has a unique email"
     return None
 
 
@@ -5256,8 +5254,9 @@ def main() -> None:
                          "VERACODE_API_ID and VERACODE_API_KEY (replaces VERACODE_SA_API_ID/KEY). "
                          "In --dry-run, audits service accounts into expiring_service_accounts.csv.")
     ap.add_argument("--sa-email-template", default=env("VERACODE_SA_EMAIL_TEMPLATE"), metavar="TEMPLATE",
-                    help="Email template for --provision-service-accounts (supports {org} and {team}, "
-                         "e.g. 'appsec+veracode-{org}@company.com'). Also reads VERACODE_SA_EMAIL_TEMPLATE.")
+                    help="Email for --provision-service-accounts: one address for every account, or a "
+                         "template with {org}/{team} (e.g. 'appsec+veracode-{org}@company.com'). "
+                         "Also reads VERACODE_SA_EMAIL_TEMPLATE.")
     ap.add_argument("--sa-username-template", default=_DEFAULT_SA_USERNAME_TEMPLATE, metavar="TEMPLATE",
                     help=f"Username template for --provision-service-accounts "
                          f"(default: '{_DEFAULT_SA_USERNAME_TEMPLATE}'; supports {{org}} and {{team}}).")
