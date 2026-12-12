@@ -1775,7 +1775,9 @@ def verify_veracode_credentials(
     sa_api_key: str,
     log: Callable[[str], None] = tprint,
 ) -> bool:
-    for attempt in range(2):
+    # New accounts can take up to a minute to authenticate (Identity API docs).
+    delays = (2, 4, 8, 16, 30)
+    for attempt in range(len(delays) + 1):
         try:
             r = veracode_request("GET", "/api/authn/v2/users/self", sa_api_id, sa_api_key)
         except Exception as exc:
@@ -1783,8 +1785,8 @@ def verify_veracode_credentials(
             return False
         if r.status_code in (200, 403):
             return True
-        if r.status_code == 401 and attempt == 0:
-            time.sleep(2)
+        if r.status_code == 401 and attempt < len(delays):
+            time.sleep(delays[attempt])
             continue
         log(f"  [ERROR] Generated credential smoke test rejected (HTTP {r.status_code})")
         return False
@@ -5066,7 +5068,13 @@ def process_org(
                             and days_rem is not None
                             and days_rem > ctx.rotate_expiring_days
                         ):
-                            should_rotate_sa = False
+                            # The key can't be read back: only skip if the org already holds it.
+                            have = check_veracode_secrets_status(ctx.api_base, org, ctx.token)
+                            if all(have.get(n) == "exists" for n in ("VERACODE_API_ID", "VERACODE_API_KEY")):
+                                should_rotate_sa = False
+                            else:
+                                buf.add(f"  Service account '{sa_username}' has valid credentials but the org "
+                                        f"secrets are missing - generating new credentials")
 
                     if sa_ready and ctx.do_provision_sa and not should_rotate_sa:
                         entry["veracode_service_account"] = {
