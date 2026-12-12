@@ -1188,13 +1188,15 @@ def _git_clone_env() -> dict[str, str]:
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
-def git_clone_bare(source_url: str) -> tuple[bool, str, str | None]:
+def git_clone_bare(source_url: str, shallow: bool = False) -> tuple[bool, str, str | None]:
+    """shallow: main's latest commit only (enough for new-repo imports; --fix-repos needs history)."""
     temp_dir: str | None = None
     try:
         temp_dir = tempfile.mkdtemp(prefix="veracode-clone-")
         bare_repo = os.path.join(temp_dir, "repo.git")
+        depth = ["--depth", "1", "--single-branch", "--branch", "main"] if shallow else []
         result = subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", source_url, bare_repo],
+            ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", *depth, source_url, bare_repo],
             capture_output=True, text=True, env=_git_clone_env(), timeout=_GIT_SUBPROCESS_TIMEOUT,
         )
         if result.returncode != 0:
@@ -1242,6 +1244,26 @@ def _redact_git_secrets(text: str, token: str) -> str:
     return text.replace(token, "***").replace(basic, "***")
 
 
+def _snapshot_commit(bare_repo: str) -> str:
+    """Parentless commit with upstream main's files. Upstream history holds every past
+    CLI binary (~1.8 GB); the files alone are ~130 MB. Same author/dates as upstream's
+    tip, so parallel workers create the same object in the shared cache."""
+    def git(*args: str, env: dict[str, str] | None = None) -> str:
+        r = subprocess.run(["git", "-C", bare_repo, *args], capture_output=True, text=True,
+                           env=env, timeout=_GIT_SUBPROCESS_TIMEOUT)
+        if r.returncode != 0:
+            raise RuntimeError(f"git {args[0]} failed: {(r.stderr or '').strip()[:200]}")
+        return (r.stdout or "").strip()
+
+    tip = git("rev-parse", "refs/heads/main^{commit}")
+    fields = git("show", "-s", "--date=raw", "--format=%an%n%ae%n%ad%n%cn%n%ce%n%cd", tip).split("\n")
+    keys = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE")
+    env = {**os.environ, **dict(zip(keys, fields))}
+    source = INTEGRATION_SOURCE_URL.removesuffix(".git")
+    return git("commit-tree", f"{tip}^{{tree}}", "-m", f"Import {source} at {tip} (without history)", env=env)
+
+
 def git_mirror_import(
     source_url: str,
     target_org: str,
@@ -1253,10 +1275,10 @@ def git_mirror_import(
 ) -> tuple[bool, str]:
     """Push the upstream integration repo to target_org/target_repo.
 
-    mirror=True (`git push --mirror`) is only safe for a new or empty target:
-    it deletes every ref the target has that upstream does not. For a
-    non-empty repo pass mirror=False, which pushes refs/heads/main only,
-    without force, and reports a rejection instead of overwriting history.
+    mirror=True is for a new or empty target only: pushes one parentless commit
+    with upstream main's files as `main` (no history, see _snapshot_commit).
+    For a non-empty repo pass mirror=False, which pushes upstream refs/heads/main
+    with history, without force, and reports a rejection instead of overwriting.
 
     With cached_clone_dir the push runs straight from the cached bare clone;
     a push to a URL does not modify the local repo, so no per-org copy is needed.
@@ -1268,8 +1290,9 @@ def git_mirror_import(
         else:
             temp_dir = tempfile.mkdtemp(prefix="veracode-import-")
             bare_repo = os.path.join(temp_dir, "repo.git")
+            depth = ["--depth", "1", "--single-branch", "--branch", "main"] if mirror else []
             clone_result = subprocess.run(
-                ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", source_url, bare_repo],
+                ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--bare", *depth, source_url, bare_repo],
                 capture_output=True, text=True, env=_git_clone_env(), timeout=_GIT_SUBPROCESS_TIMEOUT,
             )
             if clone_result.returncode != 0:
@@ -1282,7 +1305,10 @@ def git_mirror_import(
             scheme, host = "https", base.removeprefix("https://")
         target_url = f"{scheme}://{host}/{target_org}/{target_repo}.git"
 
-        push_args = ["--mirror", target_url] if mirror else [target_url, "refs/heads/main:refs/heads/main"]
+        if mirror:
+            push_args = [target_url, f"{_snapshot_commit(bare_repo)}:refs/heads/main"]
+        else:
+            push_args = [target_url, "refs/heads/main:refs/heads/main"]
         push_result = subprocess.run(
             [
                 "git", "-C", bare_repo,
@@ -5817,7 +5843,7 @@ def main() -> None:
     if (do_apply_repo or (do_fix_repos and args.apply)) and check_git_available():
         label = "[PARALLEL]" if workers > 1 else ("[fix-repos]" if do_fix_repos else "[import-repo]")
         print(f"{label} Pre-cloning integration repo...")
-        clone_ok, clone_msg, _cached_clone_dir = git_clone_bare(INTEGRATION_SOURCE_URL)
+        clone_ok, clone_msg, _cached_clone_dir = git_clone_bare(INTEGRATION_SOURCE_URL, shallow=not do_fix_repos)
         if clone_ok:
             print(f"{label} Pre-clone successful\n")
         else:
