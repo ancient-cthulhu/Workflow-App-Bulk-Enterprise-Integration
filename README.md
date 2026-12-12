@@ -217,6 +217,10 @@ The resolved team value (mode, then `--team-prefix`) drives workflow injection, 
 - Lookup table only (not a scope filter): only orgs in the current run are processed.
 - Use **one team per org** when using `--create-teams`, `--link-teams-to-workspaces`, or `--provision-service-accounts`.
 
+### Protected `main`
+
+When `main` rejects direct commits (branch protection or a ruleset requiring pull requests), the workflow, teams and `veracode.yml` changes go to the `veracode-bulk-integration` branch and one PR per org is opened into `main`. Re-runs reuse the open PR and skip files already on the branch. The PRs are listed in `pr_fallbacks.csv`; merge them to apply.
+
 ### Existing teams
 
 Teams already set in an org's workflows are kept, so a rollout never changes who sees existing results:
