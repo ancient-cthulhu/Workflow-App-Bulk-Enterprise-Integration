@@ -106,7 +106,7 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
 The script orders every step automatically so dependencies exist before later steps reference them:
 
 1. **Auth / `--install-self`**: Mints the org's GitHub App token. If the rollout App is not installed on the org yet and `--install-self` is set, installs it via the Enterprise Apps API (`repository_selection: all`) and continues in the same run.
-2. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, mirror-imports `veracode/github-actions-integration`, sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
+2. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, imports the current files of `veracode/github-actions-integration` as one commit (no history: upstream's history holds every past CLI binary, ~1.8 GB vs ~130 MB), sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
 3. **`--create-teams`**: Creates the org's resolved Veracode team if missing.
 4. **`--set-teams-*`**: Writes `teams:` into the policy and sandbox workflows and converts the IaC/Secrets workflow to the Veracode CLI with RBAC (unless `--skip-iac-rbac`).
 5. **`--install-app` + app check**: Checks if `veracode-workflow-app` is installed; installs (or unsuspends) it via the Enterprise Apps API if missing.
