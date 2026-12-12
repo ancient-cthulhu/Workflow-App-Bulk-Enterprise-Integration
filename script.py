@@ -946,6 +946,9 @@ class RunContext:
     checkpoint_file: Path
     do_iac_rbac: bool = True
     overwrite_teams: bool = False
+    # Identity API (users, teams, API keys): VERACODE_ADMIN_API_* when set, else VERACODE_API_*.
+    identity_api_id: str | None = None
+    identity_api_key: str | None = None
     secret_visibility: str = "selected"
     app: GitHubAppAuth | None = None
     do_install_app: bool = False
@@ -992,15 +995,15 @@ class RunContext:
             if not self.do_skip_agent_token and (not self.veracode_api_id or not self.veracode_api_key):
                 raise ValueError("do_set_secrets requires veracode_api_id and veracode_api_key")
             if self.do_provision_sa:
-                if not self.veracode_api_id or not self.veracode_api_key:
-                    raise ValueError("do_provision_sa requires veracode_api_id and veracode_api_key")
+                if not self.identity_api_id or not self.identity_api_key:
+                    raise ValueError("do_provision_sa requires identity_api_id and identity_api_key")
                 if not self.sa_email_template:
                     raise ValueError("do_provision_sa requires sa_email_template")
             elif not self.veracode_sa_api_id or not self.veracode_sa_api_key:
                 raise ValueError("do_set_secrets requires veracode_sa_api_id and veracode_sa_api_key")
         if self.do_create_teams:
-            if not self.veracode_api_id or not self.veracode_api_key:
-                raise ValueError("do_create_teams requires veracode_api_id and veracode_api_key")
+            if not self.identity_api_id or not self.identity_api_key:
+                raise ValueError("do_create_teams requires identity_api_id and identity_api_key")
         if self.do_link_teams:
             if not self.veracode_api_id or not self.veracode_api_key:
                 raise ValueError("do_link_teams requires veracode_api_id and veracode_api_key")
@@ -5134,6 +5137,8 @@ def validate_credentials(
     check_teams_api: bool = False,
     check_users_api: bool = False,
     sa_roles: tuple[str, ...] | None = None,
+    identity_api_id: str | None = None,
+    identity_api_key: str | None = None,
     required_scopes: dict[str, str] | None = None,
     app: GitHubAppAuth | None = None,
     required_app_permissions: dict[str, tuple[str, str]] | None = None,
@@ -5146,26 +5151,33 @@ def validate_credentials(
     else:
         _validate_github_token(api_base, token, required_scopes, errors)
 
-    if veracode_api_id and veracode_api_key:
-        if check_veracode:
-            _probe_veracode("Veracode credentials", "/srcclr/v3/workspaces",
-                            veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0})
+    if veracode_api_id and veracode_api_key and check_veracode:
+        _probe_veracode("Veracode credentials (SCA workspaces)", "/srcclr/v3/workspaces",
+                        veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0},
+                        forbidden_msg="VERACODE_API_ID/KEY cannot list SCA workspaces (HTTP 403): agent tokens "
+                                      "need a human user with Security Lead or Workspace Administrator (SCA "
+                                      "APIs don't accept API service accounts); or pass --skip-agent-token")
+    separate = bool(identity_api_id and identity_api_key)
+    iid, ikey = (identity_api_id, identity_api_key) if separate else (veracode_api_id, veracode_api_key)
+    ilabel = "Veracode admin credentials (VERACODE_ADMIN_API_*)" if separate else "Veracode credentials"
+    ienv = "VERACODE_ADMIN_API_ID/KEY" if separate else "VERACODE_API_ID/KEY"
+    if iid and ikey:
         if check_teams_api:
             _probe_veracode(
-                "Veracode credentials (Identity API teams)", "/api/authn/v2/teams",
-                veracode_api_id, veracode_api_key, errors, params={"size": 1},
-                forbidden_msg="VERACODE_API_ID/KEY cannot list teams (HTTP 403): --create-teams / "
+                f"{ilabel} (Identity API teams)", "/api/authn/v2/teams",
+                iid, ikey, errors, params={"size": 1},
+                forbidden_msg=f"{ienv} cannot list teams (HTTP 403): --create-teams / "
                               "--provision-service-accounts needs an Administrator or Admin API account",
             )
         if check_users_api:
             _probe_veracode(
-                "Veracode credentials (Identity API users)", "/api/authn/v2/users",
-                veracode_api_id, veracode_api_key, errors, params={"size": 1},
-                forbidden_msg="VERACODE_API_ID/KEY cannot list users (HTTP 403): "
+                f"{ilabel} (Identity API users)", "/api/authn/v2/users",
+                iid, ikey, errors, params={"size": 1},
+                forbidden_msg=f"{ienv} cannot list users (HTTP 403): "
                               "--provision-service-accounts needs an Administrator or Admin API account",
             )
             if sa_roles and not errors:
-                available_roles = _list_veracode_roles(veracode_api_id, veracode_api_key)
+                available_roles = _list_veracode_roles(iid, ikey)
                 if available_roles is not None:
                     missing_roles = [r for r in sa_roles if r not in available_roles]
                     if missing_roles:
@@ -5437,10 +5449,10 @@ def process_org(
     if ctx.do_create_teams and existing_org_teams:
         entry["veracode_team_platform"] = {"team_name": teams_value, "team_id": None,
                                            "action": "skipped_existing_teams", "existing": existing_org_teams}
-    elif ctx.do_create_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
+    elif ctx.do_create_teams and teams_value and ctx.identity_api_id and ctx.identity_api_key:
         try:
             team_id, team_action = ensure_veracode_team(
-                teams_value, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                teams_value, ctx.identity_api_id, ctx.identity_api_key, log=buf.add,
             )
             captured_team_id = team_id
             entry["veracode_team_platform"] = {
@@ -5644,7 +5656,7 @@ def process_org(
                         status = "partial"
                         ctx.stats.secrets_partial += 1
                 entry["secrets"] = {"status": status, "results": results}
-                if ctx.do_audit_sa and ctx.veracode_api_id and ctx.veracode_api_key:
+                if ctx.do_audit_sa and ctx.identity_api_id and ctx.identity_api_key:
                     if not teams_value:
                         entry["veracode_service_account"] = {"status": "skipped_no_team"}
                     else:
@@ -5659,8 +5671,8 @@ def process_org(
                             platform_teams,
                             ctx.sa_roles,
                             warn_days,
-                            ctx.veracode_api_id,
-                            ctx.veracode_api_key,
+                            ctx.identity_api_id,
+                            ctx.identity_api_key,
                             log=buf.add,
                         )
                         entry["veracode_service_account"] = sa_audit
@@ -5710,7 +5722,7 @@ def process_org(
                                 for name in normalize_teams_for_cli(platform_teams).split(","):
                                     try:
                                         tid = _find_veracode_team_by_name(
-                                            name, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                                            name, ctx.identity_api_id, ctx.identity_api_key, log=buf.add,
                                         )
                                     except VeracodeLookupError:
                                         tid = None
@@ -5741,8 +5753,8 @@ def process_org(
                                     sa_email,
                                     sa_team_id,
                                     ctx.sa_roles,
-                                    ctx.veracode_api_id,
-                                    ctx.veracode_api_key,
+                                    ctx.identity_api_id,
+                                    ctx.identity_api_key,
                                     log=buf.add,
                                 )
                                 if not sa_user_id:
@@ -5780,7 +5792,7 @@ def process_org(
                     sa_expiry_info: dict[str, Any] | None = None
                     if sa_ready and ctx.do_provision_sa and ctx.rotate_expiring_days is not None and sa_action != "created":
                         sa_expiry_info = get_veracode_user_credential_expiry(
-                            sa_user_id, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                            sa_user_id, ctx.identity_api_id, ctx.identity_api_key, log=buf.add,
                         )
                         days_rem = sa_expiry_info.get("days_remaining")
                         if (
@@ -5820,7 +5832,7 @@ def process_org(
                         sa_api_key = None
                     elif sa_ready and ctx.do_provision_sa:
                         generated = generate_veracode_user_credentials(
-                            sa_user_id, ctx.veracode_api_id, ctx.veracode_api_key, log=buf.add,
+                            sa_user_id, ctx.identity_api_id, ctx.identity_api_key, log=buf.add,
                         )
                         if not generated:
                             entry["veracode_service_account"] = {
@@ -6386,14 +6398,15 @@ def main() -> None:
             print("ERROR: --sa-roles must contain at least one role name.", file=sys.stderr)
             sys.exit(1)
 
-    need_veracode_admin = (
-        (do_set_secrets and not do_skip_agent_token)
-        or do_create_teams
-        or do_link_teams
-        or do_provision_sa
-        or do_audit_sa
-    )
+    need_veracode_identity = do_create_teams or do_provision_sa or do_audit_sa
     need_veracode_sca = (do_set_secrets and not do_skip_agent_token) or do_link_teams
+    # Optional Admin API (or Administrator) pair for the Identity API only.
+    admin_api_id = env("VERACODE_ADMIN_API_ID") if need_veracode_identity else None
+    admin_api_key = env("VERACODE_ADMIN_API_KEY") if need_veracode_identity else None
+    if bool(admin_api_id) != bool(admin_api_key):
+        print("ERROR: set both VERACODE_ADMIN_API_ID and VERACODE_ADMIN_API_KEY, or neither.", file=sys.stderr)
+        sys.exit(1)
+    need_veracode_admin = need_veracode_sca or (need_veracode_identity and not admin_api_id)
     need_veracode_sa_env = do_set_secrets and not do_provision_sa
     veracode_api_id = env("VERACODE_API_ID") if need_veracode_admin else None
     veracode_api_key = env("VERACODE_API_KEY") if need_veracode_admin else None
@@ -6412,7 +6425,10 @@ def main() -> None:
               "(--set-teams-auto/-file/-hybrid).", file=sys.stderr)
         sys.exit(1)
 
-    if need_veracode_admin or need_veracode_sa_env:
+    if admin_api_id:
+        print("[veracode] Identity API (users, teams, API keys): VERACODE_ADMIN_API_ID"
+              + ("; SCA (workspaces, agent tokens): VERACODE_API_ID" if need_veracode_sca else ""))
+    if need_veracode_admin or admin_api_id or need_veracode_sa_env:
         try:
             import veracode_api_signing  # noqa: F401
         except ImportError:
@@ -6522,6 +6538,8 @@ def main() -> None:
         check_teams_api=do_create_teams or do_provision_sa,
         check_users_api=do_provision_sa or do_audit_sa,
         sa_roles=sa_roles if (do_provision_sa or do_audit_sa) else None,
+        identity_api_id=admin_api_id,
+        identity_api_key=admin_api_key,
         required_scopes=required_github_scopes(
             enterprise=bool(args.enterprise),
             writes_workflows=bool(args.apply and (do_apply_repo or do_set_teams or do_fix_repos)),
@@ -6770,6 +6788,8 @@ def main() -> None:
         veracode_api_key=veracode_api_key,
         veracode_sa_api_id=veracode_sa_api_id,
         veracode_sa_api_key=veracode_sa_api_key,
+        identity_api_id=admin_api_id or veracode_api_id,
+        identity_api_key=admin_api_key or veracode_api_key,
         total_orgs=total_orgs,
         report_path=report_path,
         checkpoint_file=checkpoint_file,

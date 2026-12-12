@@ -126,6 +126,7 @@ An import that finished after a timeout is detected on the next run (no `default
 |`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY`|All GitHub calls (per-org + enterprise installation tokens)|Enterprise GitHub App, see [GitHub Enterprise App Setup](#github-enterprise-app-setup)|
 |`GITHUB_TOKEN`|Fallback when App variables are not set (`--token-env NAME` overrides)|Classic PAT, see [GitHub Token](#github-token-pat-fallback)|
 |`VERACODE_API_ID` / `VERACODE_API_KEY`|Veracode API calls: teams, service accounts, SCA workspaces, agent tokens, links. Never stored in GitHub.|**Human user** with **Administrator** role|
+|`VERACODE_ADMIN_API_ID` / `VERACODE_ADMIN_API_KEY` *(optional)*|Identity API only: teams (`--create-teams`), service accounts and their API keys (`--provision-service-accounts`, `--audit-service-accounts`). `VERACODE_API_ID`/`KEY` is then only needed for SCA (workspaces, agent tokens, `--link-teams-to-workspaces`). Use when the human account can't manage users (e.g. Security Lead), since SCA APIs don't accept API service accounts.|API service account with **Admin API**, or human **Administrator**|
 |`VERACODE_SA_API_ID` / `VERACODE_SA_API_KEY`|Stored as `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets. **Not required** when `--provision-service-accounts` is set.|API service account|
 |`VERACODE_SA_EMAIL_TEMPLATE`|Default for `--sa-email-template` (e.g. `appsec+veracode-{org}@company.com`)|-|
 
