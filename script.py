@@ -3718,9 +3718,9 @@ def inject_teams_into_workflows(
             "sha": sha,
             "branch": "main",
         }
-        r = request("PUT", url, token, json=payload)
+        r = put_contents(url, token, payload, log)
 
-        if r.status_code == 409:
+        if r.status_code == 409 and not _pr_required(r):
             # Stale sha race: re-fetch and retry once with fresh sha.
             log(f"  [{org}] PUT {workflow_path} returned 409 (stale sha) - refetching and retrying")
             r_refetch = request("GET", url, token, params={"ref": "main"})
@@ -3740,7 +3740,7 @@ def inject_teams_into_workflows(
                 action = fresh_action
                 payload["sha"] = fresh_sha
                 payload["content"] = b64encode(fresh_new.encode("utf-8")).decode("utf-8")
-                r = request("PUT", url, token, json=payload)
+                r = put_contents(url, token, payload, log)
 
         if r.status_code in (200, 201):
             modified_count += 1
@@ -3780,6 +3780,92 @@ def inject_teams_into_workflows(
 # ---------------------------------------------------------------------------
 # veracode.yml helpers
 # ---------------------------------------------------------------------------
+
+PR_BRANCH = "veracode-bulk-integration"
+_CONTENTS_URL_RE = re.compile(r"^(?P<base>.+)/repos/(?P<org>[^/]+)/(?P<repo>[^/]+)/contents/(?P<path>.+)$")
+_pr_lock = threading.Lock()
+_pr_branch_ready: set[str] = set()  # org/repo branches prepared this run (never reset twice)
+pr_fallback_rows: list[list[str]] = []  # [org, repo, file, pr_url_or_note]
+
+
+def _pr_required(r: requests.Response) -> bool:
+    """main rejects direct commits (branch protection or ruleset)."""
+    if r.status_code not in (403, 409, 422):
+        return False
+    text = (r.text or "").lower()
+    return any(k in text for k in ("pull request", "protected branch", "repository rule", "rule violation"))
+
+
+def put_contents(url: str, token: str, payload: dict[str, Any],
+                 log: Callable[[str], None] = tprint) -> requests.Response:
+    """PUT a file on main; when main requires PRs, commit it to PR_BRANCH and open
+    (or reuse) one PR into main for the org instead."""
+    r = request("PUT", url, token, json=payload)
+    if not _pr_required(r):
+        return r
+    m = _CONTENTS_URL_RE.match(url)
+    if not m:
+        return r
+    base, org, repo, path = m["base"], m["org"], m["repo"], m["path"]
+    rp = f"{base}/repos/{org}/{repo}"
+    key = f"{org}/{repo}"
+    pulls = request("GET", f"{rp}/pulls", token, params={"head": f"{org}:{PR_BRANCH}", "base": "main", "state": "open"})
+    open_pr = pulls.json()[0] if pulls.status_code == 200 and pulls.json() else None
+    with _pr_lock:
+        ready = key in _pr_branch_ready
+        _pr_branch_ready.add(key)
+    if not ready:
+        main_ref = request("GET", f"{rp}/git/ref/heads/main", token)
+        if main_ref.status_code != 200:
+            return r
+        main_sha = main_ref.json()["object"]["sha"]
+        branch = request("GET", f"{rp}/git/ref/heads/{PR_BRANCH}", token)
+        if branch.status_code == 404:
+            made = request("POST", f"{rp}/git/refs", token, json={"ref": f"refs/heads/{PR_BRANCH}", "sha": main_sha})
+            if made.status_code not in (200, 201):
+                return made
+        elif not open_pr:  # leftover bot branch with no open PR: restart it from main
+            request("PATCH", f"{rp}/git/refs/heads/{PR_BRANCH}", token, json={"sha": main_sha, "force": True})
+
+    current = request("GET", url, token, params={"ref": PR_BRANCH})
+    body = {**payload, "branch": PR_BRANCH}
+    body.pop("sha", None)
+    if current.status_code == 200:
+        if current.json().get("content", "").replace("\n", "") == payload.get("content", "").replace("\n", ""):
+            r_put = current  # already on the branch (re-run)
+        else:
+            body["sha"] = current.json().get("sha")
+            r_put = request("PUT", url, token, json=body)
+    else:
+        r_put = request("PUT", url, token, json=body)
+    if r_put.status_code not in (200, 201):
+        log(f"  [{org}] {path}: main requires a PR and commit to '{PR_BRANCH}' failed: HTTP {r_put.status_code}")
+        return r_put
+
+    if open_pr:
+        note = open_pr.get("html_url", "")
+    else:
+        made = request("POST", f"{rp}/pulls", token, json={
+            "title": "Veracode integration update",
+            "head": PR_BRANCH,
+            "base": "main",
+            "body": "Opened by Workflow-App-Bulk-Enterprise-Integration because `main` requires pull requests. "
+                    "Merge to apply the Veracode workflow, teams and veracode.yml changes.",
+        })
+        if made.status_code in (200, 201):
+            note = made.json().get("html_url", "")
+        elif made.status_code == 422 and "already exists" in made.text.lower():
+            again = request("GET", f"{rp}/pulls", token,
+                            params={"head": f"{org}:{PR_BRANCH}", "base": "main", "state": "open"})
+            note = again.json()[0].get("html_url", "") if again.status_code == 200 and again.json() else ""
+        else:
+            note = (f"branch '{PR_BRANCH}' only, PR not opened (HTTP {made.status_code}; "
+                    f"App needs Pull requests: Read and write)")
+    log(f"  [{org}] {path}: main requires a PR - committed to '{PR_BRANCH}': {note}")
+    with _pr_lock:
+        pr_fallback_rows.append([org, repo, path, note])
+    return r_put
+
 
 def _put_veracode_yml_with_backup(
     api_base: str,
@@ -3821,7 +3907,7 @@ def _put_veracode_yml_with_backup(
 
         r_default = request("GET", default_veracode_url, token, params={"ref": "main"})
         if r_default.status_code == 404:
-            r_backup = request("PUT", default_veracode_url, token, json={
+            r_backup = put_contents(default_veracode_url, token, {
                 "message": "Preserve current veracode.yml as default-veracode.yml before update",
                 "content": original_content_b64,
                 "branch": "main",
@@ -3831,7 +3917,7 @@ def _put_veracode_yml_with_backup(
         elif r_default.status_code != 200:
             return False, f"backup_failed:{r_default.status_code}"
 
-        r_put = request("PUT", veracode_url, token, json={
+        r_put = put_contents(veracode_url, token, {
             "message": update_message,
             "content": b64encode(yml_content.encode("utf-8")).decode("utf-8"),
             "branch": "main",
@@ -3840,7 +3926,7 @@ def _put_veracode_yml_with_backup(
         return (True, "updated_with_backup") if r_put.status_code in (200, 201) else (False, f"put_failed:{r_put.status_code}")
 
     if r.status_code == 404:
-        r_put = request("PUT", veracode_url, token, json={
+        r_put = put_contents(veracode_url, token, {
             "message": "Add veracode.yml configuration",
             "content": b64encode(yml_content.encode("utf-8")).decode("utf-8"),
             "branch": "main",
@@ -6798,6 +6884,9 @@ def main() -> None:
     _write_or_merge_csv(outdir / "missing_veracode_repo.csv", ["organization", "repo_name", "note"], ctx.missing_repo_rows)
     _write_or_merge_csv(outdir / "missing_workflow_app.csv", ["organization", "app_slug", "note"], ctx.missing_app_rows)
     _write_or_merge_csv(outdir / "manual_install_links.csv", ["organization", "install_link", "reason"], ctx.manual_links_rows)
+    if pr_fallback_rows:
+        _write_or_merge_csv(outdir / "pr_fallbacks.csv", ["organization", "repo", "file", "pull_request"],
+                            pr_fallback_rows)
     _write_or_merge_csv(outdir / "actions_allowlist_issues.csv", ["organization", "status", "missing_or_detail"], ctx.actions_allowlist_rows)
     if do_audit_sa or ctx.expiring_sa_rows:
         _write_or_merge_csv(
@@ -6927,6 +7016,9 @@ def main() -> None:
     print(" - missing_veracode_repo.csv")
     print(" - missing_workflow_app.csv")
     print(" - manual_install_links.csv")
+    if pr_fallback_rows:
+        prs = sorted({(r[0], r[3]) for r in pr_fallback_rows})
+        print(f" - pr_fallbacks.csv ({len(prs)} org(s): main requires PRs - merge them to apply)")
     print(" - actions_allowlist_issues.csv")
     if do_audit_sa or ctx.expiring_sa_rows:
         print(" - expiring_service_accounts.csv")

@@ -169,6 +169,7 @@ Set the permissions below under **Permissions & events**. Startup validation che
 |Repository|Contents|Read and write|`contents`|Mirror import, `veracode.yml`, repo files|
 |Repository|Metadata|Read-only *(auto)*|`metadata`|Repo ID lookups for secret visibility and Actions repo enablement|
 |Repository|Workflows|Read and write|`workflows`|Push/edit `.github/workflows/*` (`--import-repo`, `--set-teams-*`, `--fix-repos`)|
+|Repository|Pull requests|Read and write|`pull_requests`|Open the fallback PR when `main` requires pull requests (without it the changes stay on the `veracode-bulk-integration` branch)|
 |Organization|Administration|Read-only *(**Read and write** for `--fix-actions-allowlist`)*|`organization_administration`|Check `veracode-workflow-app` & Actions policy (write to auto-fix `selected` allowlists and enable `veracode`)|
 |Organization|Secrets|Read and write *(Read-only for dry run)*|`organization_secrets`|Read/write `VERACODE_API_ID`, `VERACODE_API_KEY`, `VERACODE_AGENT_TOKEN`|
 |Enterprise|Enterprise organization installations|Read and write *(Read-only for `--enterprise` discovery only)*|`enterprise_organization_installations`|`--enterprise` org discovery, `--install-self`, and `--install-app` (`veracode-workflow-app`)|
@@ -288,6 +289,10 @@ The resolved team value (mode, then `--team-prefix`) drives workflow injection, 
 - Columns: `org,teams`. Dry runs only create it **if missing**, so manual edits are preserved.
 - Lookup table only (not a scope filter): only orgs in the current run are processed.
 - Use **one team per org** when using `--create-teams`, `--link-teams-to-workspaces`, or `--provision-service-accounts`.
+
+### Protected `main`
+
+When `main` rejects direct commits (branch protection or a ruleset requiring pull requests), the workflow, teams and `veracode.yml` changes go to the `veracode-bulk-integration` branch and one PR per org is opened into `main`. Re-runs reuse the open PR and skip files already on the branch. The PRs are listed in `pr_fallbacks.csv`; merge them to apply.
 
 ### Existing teams
 
