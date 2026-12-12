@@ -102,7 +102,7 @@ This is the recommended setup using a [classic PAT](#github-token) and per-org V
 
 The script orders every step automatically so dependencies exist before later steps reference them:
 
-1. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, mirror-imports `veracode/github-actions-integration`, sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
+1. **`--import-repo`** *(or `--fix-repos`)*: Creates the private `veracode` repo, imports the current files of `veracode/github-actions-integration` as one commit (no history: upstream's history holds every past CLI binary, ~1.8 GB vs ~130 MB), sets `main` as default branch, and adds the onboarding `veracode.yml` (backing up upstream's as `default-veracode.yml`).
 2. **`--create-teams`**: Creates the org's resolved Veracode team if missing.
 3. **`--set-teams-*`**: Writes `teams:` into the policy and sandbox workflows and converts the IaC/Secrets workflow to the Veracode CLI with RBAC (unless `--skip-iac-rbac`).
 4. **App check**: Checks whether `veracode-workflow-app` is installed (and not suspended). Missing or suspended orgs are written to `out/missing_workflow_app.csv` and `out/manual_install_links.csv`.
