@@ -261,6 +261,18 @@ Grants each org's team visibility into its agent-based SCA workspace (`Manage Wo
 
 With a `--set-teams-*` flag, replaces the `veracode/container_iac_secrets_scanning` step in `veracode-iac-secrets-scan.yml` with a Veracode CLI step (`veracode scan ... --app-name "<org/repo>" --create-app --teams "<resolved teams>"`) so IaC/Secrets results appear under **Container & IaC Analysis** for the team instead of Security Leads only. Requires CLI 2.55.0+ from `tools.veracode.com` (x64 Linux, Windows, or macOS runner — no Linux ARM build) and a service account belonging to the assigned team (or with `noteamrestrictionapi`). Pass `--skip-iac-rbac` to leave the workflow untouched.
 
+Re-runs upgrade an IaC step that an earlier version of this script wrote to the current one, keeping its `VERACODE_TEAMS` (`block_upgraded`). A step edited by hand is left as it is (`block_customized`).
+
+Exit codes of the IaC/Secrets step ([Veracode CLI exit codes](https://docs.veracode.com/r/CLI_exit_codes)):
+
+|Exit code|When|
+|---|---|
+|`0`|Passed, or a failure that isn't gating (shown as a warning).|
+|`1`, `2`, ...|The Veracode CLI failed (1 generic error, 2 parser error: check command input and user permissions) and `break_build_on_error` is `true`. The CLI's own code is passed through and wins over a policy failure, because the results may be incomplete. Install, CLI version and policy download failures always fail the step.|
+|`3`|The scan completed, but the application did not pass policy, and `break_build_policy_findings` is `true`.|
+
+Step outputs for later steps: `cli_exit_code` (last scan's raw code), `policy_passed` (`true`/`false`/`unknown`) and `scan_error` (`true`/`false`).
+
 -----
 
 ## Automated Ongoing Maintenance
@@ -284,6 +296,8 @@ Copy [examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml) in
 |`veracode_iac_secrets_scan`|**`true`**|-|`false`|
 
 > **Warning:** IaC policy findings and SCA scan errors **do break builds** with the included `veracode.yml`. Edit it *before* `--import-repo` if onboarding should not gate builds.
+
+For the IaC/Secrets scan, `break_build_policy_findings` makes the step exit `3` when the application did not pass policy, and `break_build_on_error` makes it exit with the Veracode CLI's own error code (see [IaC/Secrets RBAC](#iacsecrets-rbac)).
 
 Update `veracode.yml` across all orgs later (original kept in `default-veracode.yml`):
 
@@ -374,7 +388,7 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`actions_allowlist.status`|`all_allowed`, `selected_ok`, `local_only`, `selected_missing`, `actions_disabled`, `repo_not_enabled`, `no_permission`, `error` (`fix_action` added when `--fix-actions-allowlist` runs)|
 |`veracode_team_platform.action`|`created`, `already_exists`, `error`|
 |`teams_injection.action`|`teams_updated_<N>_files`, `teams_kept_existing_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
-|`teams_injection.files.<file>`|`converted` (IaC), `teams_updated`, `kept_existing`, `already_current`, `not_found`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value`, `invalid_yaml`, `failed:<status>`, `error:<msg>`|
+|`teams_injection.files.<file>`|`converted` / `block_upgraded` / `block_customized` / `teams_updated_block_customized` (IaC), `teams_updated`, `kept_existing`, `already_current`, `not_found`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value`, `invalid_yaml`, `failed:<status>`, `error:<msg>`|
 |`teams_injection.existing`|Teams each file had before the run (files without teams omitted).|
 |`veracode_service_account.action` / `.status`|Apply: `created`, `updated`, `already_current`, `skipped_no_team`, `team_not_found`, `error` (`credentials_action: fresh_skipped` when skipped by `--rotate-expiring-days`). Dry run: `ok`, `expiring`, `expired`, `no_credentials`, `missing`, `drift`, `error`|
 |`secrets.status`|Apply: `set`, `partial`, `skipped_fresh`, `skipped`, `error`. Dry run: `all_exist`, `all_missing`, `partial`, `no_permission`|
