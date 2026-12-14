@@ -1049,6 +1049,7 @@ def finalize_report(report_path: Path) -> None:
 CHECKPOINT_VERSION = 2
 _FAILED_ACTION_PREFIXES = (
     "error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml", "read_failed",
+    "runs_on_not_kept",
 )
 _FAILED_EXACT_VALUES = frozenset({
     "workspace_not_found",
@@ -2498,6 +2499,7 @@ def check_repo_health(
                 api_base, org, repo, token, effective_yml,
                 update_message="Add missing veracode.yml during fix-repos remediation",
                 preread=r,
+                log=log,
             )
             result.veracode_yml_action = yml_action if yml_ok else f"failed:{yml_action}"
             log(f"  [{org}] veracode.yml: {result.veracode_yml_action}")
@@ -2509,6 +2511,7 @@ def check_repo_health(
             api_base, org, repo, token, yml_content,
             update_message="Update veracode.yml during fix-repos remediation",
             preread=r,
+            log=log,
         )
         result.veracode_yml_action = yml_action if yml_ok else f"failed:{yml_action}"
     else:
@@ -3452,6 +3455,189 @@ def put_contents(url: str, token: str, payload: dict[str, Any],
     return r_put
 
 
+# ---------------------------------------------------------------------------
+# Keep each org's runs_on when Bulk writes veracode.yml
+# ---------------------------------------------------------------------------
+# runs_on (default.runs_on, actions.<scan>.build.runs_on, at any depth) points scans at the org's own
+# runners. A template that lacks it moves the org to GitHub-hosted runners and breaks its scans, so
+# the org's values are copied into the template line by line (comments and quoting kept). The
+# result must parse to the template plus exactly those values, without duplicate keys; otherwise
+# nothing is written.
+_RO_KEY_RE = re.compile(r"^(?P<indent>[ ]*)(?P<key>[A-Za-z0-9_\-]+)[ ]*:(?:[ ]|$)")
+
+
+def _ro_blank(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+
+def _ro_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _ro_end(lines: list[str], idx: int) -> int:
+    """End (exclusive) of the node whose key is on lines[idx]."""
+    ind = _ro_indent(lines[idx])
+    j = idx + 1
+    while j < len(lines):
+        ln = lines[j]
+        if not _ro_blank(ln):
+            li = _ro_indent(ln)
+            if li < ind or (li == ind and not ln.lstrip(" ").startswith("- ")):
+                break
+        j += 1
+    while j > idx + 1 and _ro_blank(lines[j - 1]):  # trailing blanks/comments belong to the next node
+        j -= 1
+    return j
+
+
+def _ro_locate(lines: list[str], path: tuple) -> list[tuple[int, int]]:
+    """[(key_idx, end)] for the leading keys of path found in lines."""
+    found: list[tuple[int, int]] = []
+    lo, hi, parent = 0, len(lines), -1
+    for key in path:
+        child = None
+        for j in range(lo, hi):
+            if _ro_blank(lines[j]):
+                continue
+            ind = _ro_indent(lines[j])
+            if ind <= parent:
+                continue
+            if child is None:
+                child = ind
+            m = _RO_KEY_RE.match(lines[j].rstrip("\r\n"))
+            if ind == child and m and m["key"] == key:
+                e = _ro_end(lines, j)
+                found.append((j, e))
+                lo, hi, parent = j + 1, e, ind
+                break
+        else:
+            return found
+    return found
+
+
+def _ro_node_lines(text: str, path: tuple) -> list[str] | None:
+    lines = text.splitlines(keepends=True)
+    loc = _ro_locate(lines, path)
+    if len(loc) != len(path):
+        return None
+    i, e = loc[-1]
+    return [ln.rstrip("\r\n") for ln in lines[i:e]]
+
+
+def _ro_set_node(text: str, path: tuple, node: list[str]) -> str:
+    """Replace (or insert, with any missing parent keys) the node at path."""
+    eol = _CRLF if _CRLF in text else "\n"
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += eol
+    loc = _ro_locate(lines, path)
+    shift_from = _ro_indent(node[0])
+    keys: list[str] = []
+    if len(loc) == len(path):
+        i, e = loc[-1]
+        at, ind = i, _ro_indent(lines[i])
+        del lines[i:e]
+    else:
+        keys = list(path[len(loc):-1])
+        if loc:
+            pi, pe = loc[-1]
+            kids = [ln for ln in lines[pi + 1:pe] if not _ro_blank(ln)]
+            ind = _ro_indent(kids[0]) if kids else _ro_indent(lines[pi]) + 2
+            at = pe  # after existing children, so a re-run rebuilds the same order
+        else:
+            ind, at = 0, len(lines)
+    new = []
+    for k in keys:
+        new.append(" " * ind + k + ":" + eol)
+        ind += 2
+    new += [" " * ind + ln[shift_from:] + eol if ln.strip() else eol for ln in node]
+    lines[at:at] = new
+    return "".join(lines)
+
+
+class _RoStrictLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate keys (last-wins would hide a bad edit)."""
+
+
+def _ro_strict_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict:
+    loader.flatten_mapping(node)
+    seen = set()
+    for k, _ in node.value:
+        key = loader.construct_object(k, deep=True)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", k.start_mark)
+        seen.add(key)
+    return loader.construct_mapping(node, deep=True)
+
+
+_RoStrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _ro_strict_mapping)
+
+
+def _ro_load(text: str, strict: bool = False) -> dict | None:
+    try:
+        d = yaml.load(text, Loader=_RoStrictLoader if strict else yaml.SafeLoader)  # noqa: S506 - SafeLoader subclass
+    except yaml.YAMLError:
+        return None
+    return d if isinstance(d, dict) else ({} if d is None else None)
+
+
+def _ro_paths(d: Any, prefix: tuple = ()) -> list[tuple]:
+    out: list[tuple] = []
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k == "runs_on":
+                out.append(prefix + (k,))
+            else:
+                out += _ro_paths(v, prefix + (k,))
+    return out
+
+
+_RO_MISSING = object()
+
+
+def _ro_get(d: Any, path: tuple) -> Any:
+    for k in path:
+        if not isinstance(d, dict) or k not in d:
+            return _RO_MISSING
+        d = d[k]
+    return d
+
+
+def keep_runs_on(current_text: str | None, new_text: str) -> tuple[str, list[str], str]:
+    """new_text with every runs_on of current_text carried over: (text, ["path=value", ...], problem).
+
+    problem is "" or "runs_on_not_kept" (the org's runs_on couldn't be carried over safely: write nothing).
+    """
+    if current_text is None:
+        return new_text, [], ""
+    src = current_text.replace(_CRLF, "\n")
+    cur, new = _ro_load(src), _ro_load(new_text)
+    if cur is None:  # unreadable org file: only safe to replace when it has no runner setting
+        return new_text, [], ("runs_on_not_kept" if "runs_on" in src else "")
+    if new is None:
+        return new_text, [], "runs_on_not_kept"
+    text, want, kept = new_text, copy.deepcopy(new), []
+    for path in _ro_paths(cur):
+        value = _ro_get(cur, path)
+        if _ro_get(new, path) == value:
+            continue
+        node = _ro_node_lines(src, path)
+        if node is None:
+            return new_text, [], "runs_on_not_kept"
+        text = _ro_set_node(text, path, node)
+        d = want
+        for k in path[:-1]:
+            if not isinstance(d.get(k), dict):
+                d[k] = {}
+            d = d[k]
+        d[path[-1]] = value
+        kept.append(f"{'.'.join(map(str, path))}={value}")
+    if kept and (_ro_load(text) != want or _ro_load(text, strict=True) != want):
+        return new_text, [], "runs_on_not_kept"
+    return text, kept, ""
+
+
 def _put_veracode_yml_with_backup(
     api_base: str,
     org: str,
@@ -3460,6 +3646,7 @@ def _put_veracode_yml_with_backup(
     yml_content: str,
     update_message: str = "Update veracode.yml with new configuration",
     preread: requests.Response | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> tuple[bool, str]:
     """`preread`: reuse an existing GET of this same URL at ref=main (its sha is
     used for the update). Only valid if no write happened in between.
@@ -3471,6 +3658,8 @@ def _put_veracode_yml_with_backup(
     never replace it with an earlier Bulk template; if that backup cannot be
     written (or its existence checked) veracode.yml is left untouched and
     `backup_failed:<status>` is returned.
+    Every runs_on in the org's current file is kept (keep_runs_on); when that can't be
+    done safely nothing is written and `runs_on_not_kept` is returned.
     """
     ok_yaml, parsed = _load_yaml(yml_content)
     if not ok_yaml or not isinstance(parsed, dict):
@@ -3487,7 +3676,16 @@ def _put_veracode_yml_with_backup(
             original_text = b64decode(original_content_b64).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             original_text = None
-        if original_text is not None and original_text.replace(_CRLF, "\n") == yml_content.replace(_CRLF, "\n"):
+        kept_runs_on: list[str] = []
+        problem = "runs_on_not_kept" if original_text is None else ""  # unreadable: runners unknown
+        if not problem:
+            yml_content, kept_runs_on, problem = keep_runs_on(original_text, yml_content)
+        if problem:
+            if log:
+                log(f"  [{org}] veracode.yml NOT updated: its runs_on (custom runners) could not be kept "
+                    "in the new file safely - update it by hand")
+            return False, problem
+        if original_text.replace(_CRLF, "\n") == yml_content.replace(_CRLF, "\n"):
             return True, "already_current"
 
         r_default = request("GET", default_veracode_url, token, params={"ref": "main"})
@@ -3508,7 +3706,11 @@ def _put_veracode_yml_with_backup(
             "branch": "main",
             "sha": original_sha,
         })
-        return (True, "updated_with_backup") if r_put.status_code in (200, 201) else (False, f"put_failed:{r_put.status_code}")
+        if r_put.status_code not in (200, 201):
+            return False, f"put_failed:{r_put.status_code}"
+        if kept_runs_on and log:
+            log(f"  [{org}] veracode.yml: kept the org's runs_on: {'; '.join(kept_runs_on)}")
+        return True, "updated_with_backup"
 
     if r.status_code == 404:
         r_put = put_contents(veracode_url, token, {
@@ -3584,6 +3786,7 @@ def inject_veracode_yml(
     return _put_veracode_yml_with_backup(
         api_base, org, repo, token, yml_content,
         update_message="Update Veracode workflow configuration with custom settings",
+        log=log,
     )
 
 
@@ -3603,7 +3806,7 @@ def update_veracode_yml_in_repo(
         if repo_is_empty(api_base, org, repo, token):
             log(f"  [{org}] Skipping veracode.yml update - repo '{repo}' is empty (not yet imported)")
             return False, "repo_empty"
-    return _put_veracode_yml_with_backup(api_base, org, repo, token, yml_content)
+    return _put_veracode_yml_with_backup(api_base, org, repo, token, yml_content, log=log)
 
 
 # ---------------------------------------------------------------------------
@@ -4699,7 +4902,8 @@ def process_org(
                     ctx.stats.yml_updated += 1
                 elif ya in ("present_no_update", "already_current"):
                     ctx.stats.yml_skipped += 1
-                elif ya.startswith(("failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml")):
+                elif ya.startswith(("failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml",
+                                    "runs_on_not_kept")):
                     ctx.stats.yml_failed += 1
 
                 ra = health.reimport_action
@@ -5439,7 +5643,8 @@ def main() -> None:
         help=(
             "[apply] Push a veracode.yml to the 'veracode' repo in every org, overwriting the "
             "current file. Omit FILE to fetch from upstream; pass a local FILE path for custom. "
-            "The current file is backed up as default-veracode.yml before overwriting."
+            "The current file is backed up as default-veracode.yml before overwriting. "
+            "Each org's runs_on (custom runners) is kept."
         ),
     )
     ap.add_argument(
