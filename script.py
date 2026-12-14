@@ -1049,7 +1049,7 @@ def finalize_report(report_path: Path) -> None:
 CHECKPOINT_VERSION = 2
 _FAILED_ACTION_PREFIXES = (
     "error", "failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml", "read_failed",
-    "runs_on_not_kept",
+    "org_settings_not_kept",
 )
 _FAILED_EXACT_VALUES = frozenset({
     "workspace_not_found",
@@ -3456,13 +3456,18 @@ def put_contents(url: str, token: str, payload: dict[str, Any],
 
 
 # ---------------------------------------------------------------------------
-# Keep each org's runs_on when Bulk writes veracode.yml
+# Keep each org's own build settings when Bulk writes veracode.yml
 # ---------------------------------------------------------------------------
-# runs_on (default.runs_on, actions.<scan>.build.runs_on, at any depth) points scans at the org's own
-# runners. A template that lacks it moves the org to GitHub-hosted runners and breaks its scans, so
-# the org's values are copied into the template line by line (comments and quoting kept). The
-# result must parse to the template plus exactly those values, without duplicate keys; otherwise
-# nothing is written.
+# Settings an org sets for its own environment (Veracode docs, veracode.yml configurations):
+# runs_on (default.runs_on, actions.<scan>.build.runs_on: which runners), packager_image and
+# predependency_command (actions.<scan>.build: how the build runs), use_custom_workflow (the org's own
+# build workflow) and actions.ruby (Ruby/bundler versions). A template that lacks them silently moves
+# the org to hosted runners / default builds and breaks its scans, so the org's values are copied into
+# the template line by line (comments and quoting kept). The result must parse to the template plus
+# exactly those values, without duplicate keys; otherwise nothing is written.
+_ORG_SETTING_KEYS = frozenset({"runs_on", "packager_image", "predependency_command", "use_custom_workflow"})
+_ORG_SETTING_NODES = frozenset({("actions", "ruby")})
+_UPSTREAM_PLACEHOLDERS = frozenset({"WORKFLOW_NAME", "ENTER_WORKFLOW_NAME"})  # old upstream use_custom_workflow values
 _RO_KEY_RE = re.compile(r"^(?P<indent>[ ]*)(?P<key>[A-Za-z0-9_\-]+)[ ]*:(?:[ ]|$)")
 
 
@@ -3486,7 +3491,9 @@ def _ro_end(lines: list[str], idx: int) -> int:
             if li < ind or (li == ind and not ln.lstrip(" ").startswith("- ")):
                 break
         j += 1
-    while j > idx + 1 and _ro_blank(lines[j - 1]):  # trailing blanks/comments belong to the next node
+    # Trailing blank lines and comments at or left of the key belong to the next node; deeper ones
+    # (e.g. a shell comment closing a predependency_command block) stay with this one.
+    while j > idx + 1 and (not lines[j - 1].strip() or (_ro_blank(lines[j - 1]) and _ro_indent(lines[j - 1]) <= ind)):
         j -= 1
     return j
 
@@ -3583,13 +3590,16 @@ def _ro_load(text: str, strict: bool = False) -> dict | None:
 
 
 def _ro_paths(d: Any, prefix: tuple = ()) -> list[tuple]:
+    """Paths of the org settings in a parsed veracode.yml (upstream placeholders excluded)."""
     out: list[tuple] = []
     if isinstance(d, dict):
         for k, v in d.items():
-            if k == "runs_on":
-                out.append(prefix + (k,))
+            p = prefix + (k,)
+            if k in _ORG_SETTING_KEYS or p in _ORG_SETTING_NODES:
+                if not (isinstance(v, str) and v.strip() in _UPSTREAM_PLACEHOLDERS):
+                    out.append(p)
             else:
-                out += _ro_paths(v, prefix + (k,))
+                out += _ro_paths(v, p)
     return out
 
 
@@ -3604,19 +3614,19 @@ def _ro_get(d: Any, path: tuple) -> Any:
     return d
 
 
-def keep_runs_on(current_text: str | None, new_text: str) -> tuple[str, list[str], str]:
-    """new_text with every runs_on of current_text carried over: (text, ["path=value", ...], problem).
+def keep_org_settings(current_text: str | None, new_text: str) -> tuple[str, list[str], str]:
+    """new_text with the org's own settings from current_text carried over: (text, ["path=value", ...], problem).
 
-    problem is "" or "runs_on_not_kept" (the org's runs_on couldn't be carried over safely: write nothing).
+    problem is "" or "org_settings_not_kept" (they couldn't be carried over safely: write nothing).
     """
     if current_text is None:
         return new_text, [], ""
     src = current_text.replace(_CRLF, "\n")
     cur, new = _ro_load(src), _ro_load(new_text)
-    if cur is None:  # unreadable org file: only safe to replace when it has no runner setting
-        return new_text, [], ("runs_on_not_kept" if "runs_on" in src else "")
+    if cur is None:  # unreadable org file: only safe to replace when it holds none of these settings
+        return new_text, [], ("org_settings_not_kept" if any(k in src for k in _ORG_SETTING_KEYS | {"ruby"}) else "")
     if new is None:
-        return new_text, [], "runs_on_not_kept"
+        return new_text, [], "org_settings_not_kept"
     text, want, kept = new_text, copy.deepcopy(new), []
     for path in _ro_paths(cur):
         value = _ro_get(cur, path)
@@ -3624,7 +3634,7 @@ def keep_runs_on(current_text: str | None, new_text: str) -> tuple[str, list[str
             continue
         node = _ro_node_lines(src, path)
         if node is None:
-            return new_text, [], "runs_on_not_kept"
+            return new_text, [], "org_settings_not_kept"
         text = _ro_set_node(text, path, node)
         d = want
         for k in path[:-1]:
@@ -3632,9 +3642,10 @@ def keep_runs_on(current_text: str | None, new_text: str) -> tuple[str, list[str
                 d[k] = {}
             d = d[k]
         d[path[-1]] = value
-        kept.append(f"{'.'.join(map(str, path))}={value}")
+        shown = " ".join(str(value).split())
+        kept.append(f"{'.'.join(map(str, path))}={shown[:60] + '...' if len(shown) > 60 else shown}")
     if kept and (_ro_load(text) != want or _ro_load(text, strict=True) != want):
-        return new_text, [], "runs_on_not_kept"
+        return new_text, [], "org_settings_not_kept"
     return text, kept, ""
 
 
@@ -3658,8 +3669,9 @@ def _put_veracode_yml_with_backup(
     never replace it with an earlier Bulk template; if that backup cannot be
     written (or its existence checked) veracode.yml is left untouched and
     `backup_failed:<status>` is returned.
-    Every runs_on in the org's current file is kept (keep_runs_on); when that can't be
-    done safely nothing is written and `runs_on_not_kept` is returned.
+    The org's own settings in its current file (runs_on, packager_image, predependency_command,
+    use_custom_workflow, actions.ruby) are kept (keep_org_settings); when that can't be done
+    safely nothing is written and `org_settings_not_kept` is returned.
     """
     ok_yaml, parsed = _load_yaml(yml_content)
     if not ok_yaml or not isinstance(parsed, dict):
@@ -3676,13 +3688,13 @@ def _put_veracode_yml_with_backup(
             original_text = b64decode(original_content_b64).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             original_text = None
-        kept_runs_on: list[str] = []
-        problem = "runs_on_not_kept" if original_text is None else ""  # unreadable: runners unknown
+        kept_settings: list[str] = []
+        problem = "org_settings_not_kept" if original_text is None else ""  # unreadable: settings unknown
         if not problem:
-            yml_content, kept_runs_on, problem = keep_runs_on(original_text, yml_content)
+            yml_content, kept_settings, problem = keep_org_settings(original_text, yml_content)
         if problem:
             if log:
-                log(f"  [{org}] veracode.yml NOT updated: its runs_on (custom runners) could not be kept "
+                log(f"  [{org}] veracode.yml NOT updated: its own settings (runners/build) could not be kept "
                     "in the new file safely - update it by hand")
             return False, problem
         if original_text.replace(_CRLF, "\n") == yml_content.replace(_CRLF, "\n"):
@@ -3708,8 +3720,8 @@ def _put_veracode_yml_with_backup(
         })
         if r_put.status_code not in (200, 201):
             return False, f"put_failed:{r_put.status_code}"
-        if kept_runs_on and log:
-            log(f"  [{org}] veracode.yml: kept the org's runs_on: {'; '.join(kept_runs_on)}")
+        if kept_settings and log:
+            log(f"  [{org}] veracode.yml: kept the org's settings: {'; '.join(kept_settings)}")
         return True, "updated_with_backup"
 
     if r.status_code == 404:
@@ -4903,7 +4915,7 @@ def process_org(
                 elif ya in ("present_no_update", "already_current"):
                     ctx.stats.yml_skipped += 1
                 elif ya.startswith(("failed", "put_failed", "get_failed", "backup_failed", "invalid_yaml",
-                                    "runs_on_not_kept")):
+                                    "org_settings_not_kept")):
                     ctx.stats.yml_failed += 1
 
                 ra = health.reimport_action
@@ -5644,7 +5656,8 @@ def main() -> None:
             "[apply] Push a veracode.yml to the 'veracode' repo in every org, overwriting the "
             "current file. Omit FILE to fetch from upstream; pass a local FILE path for custom. "
             "The current file is backed up as default-veracode.yml before overwriting. "
-            "Each org's runs_on (custom runners) is kept."
+            "Each org's own runner and build settings (runs_on, packager_image, predependency_command, "
+            "use_custom_workflow, actions.ruby) are kept."
         ),
     )
     ap.add_argument(
