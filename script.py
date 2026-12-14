@@ -5,6 +5,7 @@ import copy
 import csv
 import fnmatch
 import functools
+import hashlib
 import json
 import os
 import random
@@ -2768,8 +2769,9 @@ def _is_uas_step(step: dict[str, Any]) -> bool:
     return bool(_UAS_USES_VALUE_RE.match(str(step.get("uses", ""))))
 
 
-def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value: str) -> bool:
-    """The edited workflow must parse and differ from the original only in the managed key."""
+def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value: str, action: str = "") -> bool:
+    """The edited workflow must parse and differ from the original only in the managed key
+    (IaC conversion / block_upgraded: only the job holding the scanner step)."""
     ok_old, d_old = _load_yaml(old)
     ok_new, d_new = _load_yaml(new)
     if not (ok_old and ok_new and isinstance(d_old, dict) and isinstance(d_new, dict)):
@@ -2780,9 +2782,21 @@ def _workflow_edit_is_valid(workflow_path: str, old: str, new: str, teams_value:
             return False
         job, step = hits[0]
         step_env = step.get("env")
-        if not isinstance(step_env, dict) or step_env.get("VERACODE_TEAMS") != normalize_teams_for_cli(teams_value):
+        if not isinstance(step_env, dict):
             return False
-        if _IAC_RBAC_MARKER in old:  # teams update: nothing but VERACODE_TEAMS may change
+        allowed_teams = {normalize_teams_for_cli(teams_value)}
+        if action == "block_upgraded":  # the step must be the current block, teams kept or updated
+            allowed_teams |= {s.get("env", {}).get("VERACODE_TEAMS") for _, s in _iter_steps(d_old)
+                              if s.get("id") == "veracode_iac_scan" and isinstance(s.get("env"), dict)}
+            canonical = yaml.safe_load(_render_iac_block("", 0))[0]
+            mine = copy.deepcopy(step)
+            mine.get("env", {}).pop("VERACODE_TEAMS", None)
+            canonical["env"].pop("VERACODE_TEAMS", None)
+            if mine != canonical:
+                return False
+        if step_env.get("VERACODE_TEAMS") not in allowed_teams:
+            return False
+        if _IAC_RBAC_MARKER in old and action != "block_upgraded":  # teams update: nothing but VERACODE_TEAMS may change
             a, b = copy.deepcopy(d_old), copy.deepcopy(d_new)
             for d in (a, b):
                 for _, s in _iter_steps(d):
@@ -2831,6 +2845,9 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
       # Runs the Veracode CLI directly instead of veracode/container_iac_secrets_scanning so
       # IaC/secrets results are linked to the application profile and its teams (RBAC).
       # Requires Veracode CLI 2.55.0 or later; the latest CLI is installed on every run.
+      # Step exit code: 0 = passed (or nothing gating); the CLI's own error code (1 generic, 2 parser)
+      # with break_build_on_error; 3 = scan completed but did not pass policy, with
+      # break_build_policy_findings. Outputs: cli_exit_code, policy_passed, scan_error.
       - name: Run Veracode IaC/Secrets Scanning (team RBAC)
         id: veracode_iac_scan
         shell: bash
@@ -2859,9 +2876,39 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           debug() { if is_true "${DEBUG:-false}"; then echo "[debug] $*"; fi; }
 
           SCAN_ERROR=false
+          CLI_ERROR_RC=0
+          LAST_SCAN_RC=""
           POLICY_EXIT_FAILED=false
           POLICY_FAILED=false
-          scan_error() { echo "::error::$(esc "$1")"; SCAN_ERROR=true; }
+          # Veracode CLI exit codes: https://docs.veracode.com/r/CLI_exit_codes
+          cli_meaning() {
+            case "$1" in
+              1) printf 'generic error' ;;
+              2) printf 'parser error, check command input and user permissions' ;;
+              *) printf 'unknown error' ;;
+            esac
+          }
+          # An error is annotated as an error only when it fails the build (break_build_on_error).
+          scan_error() {
+            if is_true "${FAIL_BUILD_ON_ERROR:-false}"; then echo "::error::$(esc "$1")"; else echo "::warning::$(esc "$1")"; fi
+            SCAN_ERROR=true
+          }
+          # cli_error RC WHAT ARGS...: keeps the first CLI error code (3 is reserved for "did not pass policy").
+          cli_error() {
+            local rc="$1" what="$2"; shift 2
+            if [ "$CLI_ERROR_RC" -eq 0 ]; then
+              if [ "$rc" -eq 3 ]; then CLI_ERROR_RC=1; else CLI_ERROR_RC="$rc"; fi
+            fi
+            scan_error "$what (exit $rc: $(cli_meaning "$rc")). Command: veracode $*"
+          }
+          set_output() { if [ -n "${GITHUB_OUTPUT:-}" ]; then printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; fi; }
+          # finish POLICY_PASSED EXIT_CODE: writes the step outputs and exits.
+          finish() {
+            set_output cli_exit_code "$LAST_SCAN_RC"
+            set_output policy_passed "$1"
+            set_output scan_error "$SCAN_ERROR"
+            exit "$2"
+          }
 
           # Same encoding as the action (JavaScript encodeURIComponent).
           urlencode() {
@@ -2909,7 +2956,8 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             rm -f "$CLI"
             if ! powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"; then
               echo "::error::Veracode CLI Windows installation failed."
-              exit 1
+              SCAN_ERROR=true
+              finish unknown 1
             fi
           else
             CLI_DIR="$BASE_DIR/veracode-cli"
@@ -2920,7 +2968,8 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           fi
           if [ ! -f "$CLI" ]; then
             echo "::error::Veracode CLI installation failed: $(esc "$CLI") not found."
-            exit 1
+            SCAN_ERROR=true
+            finish unknown 1
           fi
 
           CLI_VERSION="$("$CLI" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
@@ -2928,7 +2977,8 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           echo "Veracode CLI version: ${CLI_VERSION:-unknown}"
           if [ -z "$CLI_VERSION" ] || ! version_ge "$CLI_VERSION" "$MIN_CLI_VERSION"; then
             echo "::error::Veracode CLI ${CLI_VERSION:-unknown} does not support --app-name/--create-app/--teams. Version $MIN_CLI_VERSION or later is required."
-            exit 1
+            SCAN_ERROR=true
+            finish unknown 1
           fi
 
           # --- RBAC: link the scan to the application profile and its teams ----------
@@ -2953,9 +3003,12 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           if [ -n "$POLICY" ]; then
             ENCODED_POLICY="$(urlencode "$POLICY")"
             debug "Policy command: veracode policy get $ENCODED_POLICY"
-            if ! (cd "$POLICY_DIR" && "$CLI" policy get "$ENCODED_POLICY"); then
-              echo "::error::Failed to download policy $(esc "$POLICY")"
-              exit 1
+            (cd "$POLICY_DIR" && "$CLI" policy get "$ENCODED_POLICY")
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::Failed to download policy $(esc "$POLICY") (exit $rc: $(cli_meaning "$rc"))"
+              SCAN_ERROR=true
+              finish unknown "$rc"
             fi
             if [ -f "$POLICY_DIR/$POLICY.rego" ]; then
               POLICY_FILE="$POLICY_DIR/$POLICY.rego"
@@ -2969,18 +3022,19 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             fi
           fi
 
-          # Exit code 3 = scan completed but did not pass policy. Anything else non-zero is an error.
+          # Exit code 3 = scan completed but did not pass policy. Any other non-zero code is a CLI error.
           # --create-app creates the profile on the first scan and links to it when it already exists.
           run_scan() {
             local label="$1"; shift
             echo "Running: veracode $* ${rbac_args[*]-}"
             "$CLI" "$@" ${rbac_args[@]+"${rbac_args[@]}"}
             local rc=$?
+            LAST_SCAN_RC="$rc"
             debug "$label exit code: $rc"
             if [ "$rc" -eq 3 ]; then
               POLICY_EXIT_FAILED=true
             elif [ "$rc" -ne 0 ]; then
-              scan_error "Veracode CLI scan failed. Exit code: $rc, Command: veracode $*"
+              cli_error "$rc" "Veracode CLI scan failed" "$@"
             fi
           }
           run_cli() {
@@ -2988,7 +3042,7 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             "$CLI" "$@"
             local rc=$?
             if [ "$rc" -ne 0 ]; then
-              scan_error "Veracode CLI command failed. Exit code: $rc, Command: veracode $*"
+              cli_error "$rc" "Veracode CLI command failed" "$@"
             fi
           }
 
@@ -3009,30 +3063,48 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             scan_error "Unable to locate scan results file: results.txt"
           fi
 
-          if is_true "${FAIL_BUILD:-false}"; then
-            if [ "$POLICY_EXIT_FAILED" = true ]; then
-              POLICY_FAILED=true
-            elif [ -f "$RESULTS_DIR/results.txt" ]; then
-              if [ -n "$POLICY_FILE" ]; then
-                if grep -Eq '^[[:space:]]+Failed[[:space:]]+│|│[[:space:]]+Failed[[:space:]]+│' "$RESULTS_DIR/results.txt"; then POLICY_FAILED=true; fi
-              else
-                if grep -Fq 'Policy Passed = false' "$RESULTS_DIR/results.txt"; then POLICY_FAILED=true; fi
-              fi
+          # Policy result: CLI exit 3, else the results table ("Failed" row with a .rego policy,
+          # else "Policy Passed = false"). unknown when a CLI error may have left results incomplete.
+          if [ "$POLICY_EXIT_FAILED" = true ]; then
+            POLICY_FAILED=true
+          elif [ -f "$RESULTS_DIR/results.txt" ]; then
+            if [ -n "$POLICY_FILE" ]; then
+              if grep -Eq '^[[:space:]]+Failed[[:space:]]+│|│[[:space:]]+Failed[[:space:]]+│' "$RESULTS_DIR/results.txt"; then POLICY_FAILED=true; fi
+            else
+              if grep -Fq 'Policy Passed = false' "$RESULTS_DIR/results.txt"; then POLICY_FAILED=true; fi
             fi
           fi
-
-          EXIT_CODE=0
           if [ "$POLICY_FAILED" = true ]; then
-            echo "::error::Veracode Container Scanning failed"
-            EXIT_CODE=1
-          elif is_true "${FAIL_BUILD:-false}"; then
-            echo "Veracode Container Scanning passed"
+            POLICY_PASSED=false
+          elif [ "$SCAN_ERROR" = true ]; then
+            POLICY_PASSED=unknown
+          else
+            POLICY_PASSED=true
           fi
+
+          POLICY_LABEL="${POLICY:-default}"
+          if [ "$POLICY_FAILED" = true ]; then
+            if is_true "${FAIL_BUILD:-false}"; then
+              echo "::error::Veracode scan completed, but the application did not pass policy $(esc "$POLICY_LABEL")."
+            else
+              echo "::warning::Veracode scan completed, but the application did not pass policy $(esc "$POLICY_LABEL")."
+            fi
+          elif [ "$POLICY_PASSED" = true ] && is_true "${FAIL_BUILD:-false}"; then
+            echo "Veracode scan completed and the application passed policy."
+          fi
+
+          # A CLI error with break_build_on_error exits with the CLI's own code; it wins over a policy
+          # failure because the results may be incomplete. Else 3 when policy was not passed and
+          # break_build_policy_findings is on. Else 0.
+          EXIT_CODE=0
           if [ "$SCAN_ERROR" = true ] && is_true "${FAIL_BUILD_ON_ERROR:-false}"; then
+            EXIT_CODE="$CLI_ERROR_RC"
+            if [ "$EXIT_CODE" -eq 0 ]; then EXIT_CODE=1; fi
             echo "Note: Build failed due to break_build_on_error flag being set to true."
-            EXIT_CODE=1
+          elif [ "$POLICY_FAILED" = true ] && is_true "${FAIL_BUILD:-false}"; then
+            EXIT_CODE=3
           fi
-          exit "$EXIT_CODE"
+          finish "$POLICY_PASSED" "$EXIT_CODE"
 
       # Upload problems never fail the job (same as the action, which ignored upload errors).
       - name: Store Veracode IaC/Secrets Scanning results
@@ -3044,6 +3116,64 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           path: ${{ runner.temp }}/veracode-iac-results/
           if-no-files-found: ignore
 """
+
+# Every earlier _IAC_RBAC_STEP_BLOCK this script shipped: sha256 of the block as written at indent 6,
+# LF line endings, VERACODE_TEAMS emptied -> its line count. A converted workflow whose block is
+# exactly one of these is upgraded to the current block, keeping its VERACODE_TEAMS line; a block
+# edited by hand matches none and is left alone (block_customized).
+_IAC_RBAC_PREVIOUS_BLOCKS = {
+    "2e592a6d9ef8148cd89b6a881d771fbaf17776af712116333b2d23501f2d2f58": 207,
+    "2e7a6aed1854d1790c0f0be81a2f5d8c323872cce39b019c131e333690df7587": 214,
+    "3d4bcb59ac4906cbecd908213c36097f3ff4506777cfe9982f058369c40a9b85": 278,
+    "594d8b1162d3aef8f067d81b104cf1c6463ae86f624727fe66b96847ec532c80": 216,
+    "91acbc0fac313895f08c1992a623163f768f469d864dd71cc1021212d5f0e528": 210,
+    "9d5712083150f425f5f235690a34bcdb2b1d957beffff6c9c756472d995265a7": 210,
+    "ab4054625c868db025407cfadb1a2af0da12b19aae2f9f3b06a90b1ad963d2fd": 194,
+    "ab78c301697499b14573851a5c1eb7b0ff22b1e0c85d64e0af9feb893e52047c": 212,
+}
+_IAC_TEAMS_ANY_LINE_RE = re.compile(r"^(?P<ind>[ \t]+)VERACODE_TEAMS:[^\n]*$", re.MULTILINE)
+
+
+def _iac_block_fingerprint(lines: list[str], item_indent: int) -> str:
+    """sha256 of block lines as they'd be at indent 6 with LF and an empty VERACODE_TEAMS."""
+    delta = item_indent - _IAC_BLOCK_INDENT
+    out: list[str] = []
+    for line in lines:
+        line = line.replace(_CRLF, "\n")
+        if not line.endswith("\n"):
+            line += "\n"
+        if line.strip() and delta > 0:
+            line = line[min(delta, _indent_of(line)):]
+        elif line.strip() and delta < 0:
+            line = " " * -delta + line
+        out.append(line)
+    text = _IAC_TEAMS_ANY_LINE_RE.sub(lambda m: m["ind"] + 'VERACODE_TEAMS: ""', "".join(out))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _upgrade_iac_block(content: str) -> tuple[str, str]:
+    """(content, action): the managed block upgraded to the current one when it is an earlier Bulk
+    version (block_upgraded), already_current, or block_customized (edited by hand: left alone)."""
+    lines = content.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if ln.strip().startswith(_IAC_RBAC_MARKER)), None)
+    if start is None:
+        return content, "block_customized"
+    item_indent = _indent_of(lines[start])
+    current = _IAC_RBAC_STEP_BLOCK.count("\n")
+    if _iac_block_fingerprint(lines[start:start + current], item_indent) == _iac_block_fingerprint(
+            _IAC_RBAC_STEP_BLOCK.splitlines(keepends=True), _IAC_BLOCK_INDENT):
+        return content, "already_current"
+    for digest, count in _IAC_RBAC_PREVIOUS_BLOCKS.items():
+        old = lines[start:start + count]
+        if len(old) == count and _iac_block_fingerprint(old, item_indent) == digest:
+            eol = _CRLF if _CRLF in content else "\n"
+            teams_line = next((ln.rstrip("\r\n") for ln in old if _IAC_TEAMS_ANY_LINE_RE.match(ln.rstrip("\r\n"))), None)
+            block = _render_iac_block("", item_indent, eol)
+            if teams_line is not None:  # keep the existing VERACODE_TEAMS line exactly (value and comment)
+                block = _IAC_TEAMS_ANY_LINE_RE.sub(lambda m: teams_line, block.replace(_CRLF, "\n"), count=1)
+                block = block if eol == "\n" else block.replace("\n", eol)
+            return "".join(lines[:start]) + block + "".join(lines[start + count:]), "block_upgraded"
+    return content, "block_customized"
 
 
 def _yaml_dq(value: str) -> str:
@@ -3177,11 +3307,18 @@ def _update_iac_teams_value(content: str, teams_value: str, update_existing: boo
 def apply_iac_rbac(content: str, teams_value: str, update_existing: bool = True) -> tuple[str, bool, str]:
     """Convert the IaC workflow to the CLI-with-RBAC step and/or set its teams.
 
-    Returns (content, changed, action) where action is one of:
-    converted, teams_updated, already_current, kept_existing, action_step_not_found.
+    Returns (content, changed, action) where action is one of: converted, block_upgraded (an earlier
+    Bulk block replaced by the current one, VERACODE_TEAMS kept), teams_updated, already_current,
+    kept_existing, block_customized / teams_updated_block_customized (block edited by hand: not
+    upgraded), action_step_not_found.
     """
     if _IAC_RBAC_MARKER in content:
-        new_content, changed, kept = _update_iac_teams_value(content, teams_value, update_existing)
+        upgraded, block_action = _upgrade_iac_block(content)
+        new_content, changed, kept = _update_iac_teams_value(upgraded, teams_value, update_existing)
+        if block_action == "block_upgraded":
+            return new_content, True, "block_upgraded"
+        if block_action == "block_customized":
+            return new_content, changed, "teams_updated_block_customized" if changed else "block_customized"
         return new_content, changed, "teams_updated" if changed else "kept_existing" if kept else "already_current"
     new_content, converted = _replace_iac_action_step(content, teams_value)
     if converted:
@@ -3202,7 +3339,7 @@ def _apply_teams_to_workflow(
         new_content, changed, action = apply_iac_rbac(content, teams_value, update_existing)
     else:
         new_content, changed, action = _edit_uploadandscan_teams(content, teams_value, update_existing)
-    if changed and not _workflow_edit_is_valid(workflow_path, content, new_content, teams_value):
+    if changed and not _workflow_edit_is_valid(workflow_path, content, new_content, teams_value, action):
         return content, False, "invalid_yaml"
     return new_content, changed, action
 
@@ -3283,6 +3420,9 @@ def inject_teams_into_workflows(
                 elif action == "unrecognized_teams_value":
                     log(f"  [{org}] {file_name}: existing 'teams' value is not a plain string or list - "
                         f"not changed, manual review needed.")
+                elif action == "block_customized":
+                    log(f"  [{org}] {file_name}: IaC step was edited by hand - not upgraded to the current "
+                        f"Bulk version (exit codes); manual review needed.")
                 elif action == "kept_existing":
                     kept_count += 1
                     log(f"  [{org}] {file_name}: kept existing teams "
@@ -3298,6 +3438,8 @@ def inject_teams_into_workflows(
 
         if action == "converted":
             message = f"Convert {file_name} to Veracode CLI with RBAC (app profile and teams)"
+        elif action == "block_upgraded":
+            message = f"Upgrade the Veracode CLI step in {file_name} (exit codes)"
         else:
             message = f"Update teams parameter in {file_name}"
         payload = {
@@ -3337,6 +3479,11 @@ def inject_teams_into_workflows(
                 source = "" if file_teams == teams_value else ", from the policy/sandbox workflow"
                 log(f"  [{org}] {file_name}: converted to Veracode CLI with RBAC "
                     f"(teams: {normalize_teams_for_cli(file_teams) or 'none'}{source})")
+            elif action == "block_upgraded":
+                log(f"  [{org}] {file_name}: upgraded the Veracode CLI step to the current version (teams kept)")
+            elif action == "teams_updated_block_customized":
+                log(f"  [{org}] {file_name}: teams updated; the IaC step was edited by hand and was not "
+                    f"upgraded to the current Bulk version (exit codes)")
         elif r.status_code == 409:
             failed_count += 1
             record(workflow_path, "failed:409")
