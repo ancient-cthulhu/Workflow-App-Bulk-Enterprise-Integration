@@ -184,7 +184,7 @@ At startup the script validates the PAT (and warns on missing scopes for the cho
 |`--rotate-expiring-days N`|With `--apply --provision-service-accounts`, rotates only missing, expired, or expiring keys (`<= N` days left), skipping fresh orgs and existing agent tokens. With `--dry-run`, audits SAs into `expiring_service_accounts.csv`.|
 |`--skip-agent-token`|With `--set-secrets`, writes only `VERACODE_API_ID` and `VERACODE_API_KEY`, leaving `VERACODE_AGENT_TOKEN` untouched.|
 |`--link-teams-to-workspaces`|Add the resolved team to the org's SCA workspace. **Rejected at startup without a `--set-teams-*` flag.**|
-|`--update-veracode-yml [FILE]`|Push `veracode.yml` to every org after backing up the current file as `default-veracode.yml`. The org's `runs_on` settings (custom runners) are kept. Omit `FILE` to fetch from upstream at `--upstream-ref`.|
+|`--update-veracode-yml [FILE]`|Push `veracode.yml` to every org after backing up the current file as `default-veracode.yml`. The org's own runner and build settings (`runs_on`, `packager_image`, `predependency_command`, `use_custom_workflow`, `actions.ruby`) are kept. Omit `FILE` to fetch from upstream at `--upstream-ref`.|
 |`--upstream-ref REF`|Upstream tag/branch for `--update-veracode-yml` without `FILE`. Default: latest release tag; `main` allowed.|
 |`--fix-repos`|Audit (`--dry-run`) or repair (`--apply`) already-imported repos. See [Fix Existing Repos](#fix-existing-repos).|
 
@@ -302,7 +302,7 @@ python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml /pat
 |Check|Repair (with `--apply`)|
 |---|---|
 |Default branch|Sets `main`.|
-|`veracode.yml`|Adds if missing; with `--update-veracode-yml`, also replaces existing (backing up to `default-veracode.yml`). Every `runs_on` the org set (`default.runs_on`, `actions.<scan>.build.runs_on`) is kept; if it can't be kept safely the file isn't touched (`runs_on_not_kept`).|
+|`veracode.yml`|Adds if missing; with `--update-veracode-yml`, also replaces existing (backing up to `default-veracode.yml`). The org's own settings are kept: `runs_on` (`default`, `actions.<scan>.build`), `packager_image`, `predependency_command`, `use_custom_workflow` and `actions.ruby`; if they can't be kept safely the file isn't touched (`org_settings_not_kept`).|
 |Teams (with `--set-teams-*`)|Injects `teams:` where none is set (existing values kept unless `--overwrite-teams`) and converts IaC workflow (unless `--skip-iac-rbac`).|
 |Broken import (no `main`, or both policy and sandbox workflows `404`)|Pushes upstream `main` without force, then runs the checks above. Diverged `main` is rejected (`failed:Push rejected ...`) and never overwritten.|
 
