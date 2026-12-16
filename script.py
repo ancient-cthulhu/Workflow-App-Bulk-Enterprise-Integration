@@ -6,6 +6,7 @@ import csv
 import fnmatch
 import functools
 import hashlib
+import io
 import json
 import os
 import random
@@ -405,6 +406,9 @@ _veracode_rate_limiter = _VeracodeRateLimiter()
 # Per-org output buffer
 # ---------------------------------------------------------------------------
 
+_PROBLEM_LINE_RE = re.compile(r"\[(?:ERROR|FAIL|WARN|WARNING)\]|\berror\b", re.IGNORECASE)
+
+
 class OrgBuffer:
     def __init__(self, org: str, org_idx: int, total_orgs: int, flush_on_add: bool = False) -> None:
         self.org = org
@@ -412,8 +416,11 @@ class OrgBuffer:
         self.total_orgs = total_orgs
         self.flush_on_add = flush_on_add
         self._lines: list[str] = []
+        self.problem_lines: list[str] = []
 
     def add(self, msg: str) -> None:
+        if _PROBLEM_LINE_RE.search(msg):
+            self.problem_lines.append(" ".join(msg.split()))
         if self.flush_on_add:
             with _print_lock:
                 print(msg, flush=True)
@@ -1084,27 +1091,158 @@ def entry_failed(entry: dict[str, Any]) -> bool:
 
     The Actions allowlist check is warn-only and never fails an org.
     """
-    def walk(node: Any, key: str | None) -> bool:
+    return bool(entry_problems(entry))
+
+
+def entry_problems(entry: dict[str, Any]) -> list[tuple[str, str]]:
+    """(where, what) for every failed step in a per-org report entry, e.g.
+    ("secrets.results.VERACODE_API_KEY", "error:HTTP 403")."""
+    out: list[tuple[str, str]] = []
+
+    def walk(node: Any, key: str | None, path: str) -> None:
         if isinstance(node, dict):
             if node.get("error"):
-                return True
+                state = node.get("status") or node.get("action")
+                what = str(node["error"])
+                if isinstance(state, str) and state and not state.startswith("error"):
+                    what = f"{state}: {what}"
+                out.append((path or "org", what))
+                return
             if key == "results":
-                return any(
-                    isinstance(v, str) and (v == "failed" or v.startswith("error"))
-                    for v in node.values()
-                )
-            return any(
-                (
-                    isinstance(v, dict) and str(v.get("fix_action", "")).startswith("failed")
-                    if k == "actions_allowlist"
-                    else walk(v, "files_item" if key in ("files", "teams_files") else k)
-                )
-                for k, v in node.items()
-            )
-        if isinstance(node, str) and (key in _STATUS_KEYS or key == "files_item"):
-            return node.startswith(_FAILED_ACTION_PREFIXES) or node in _FAILED_EXACT_VALUES
-        return False
-    return walk(entry, None)
+                out.extend((f"{path}.{k}", v) for k, v in node.items()
+                           if isinstance(v, str) and (v == "failed" or v.startswith("error")))
+                return
+            for k, v in node.items():
+                sub = f"{path}.{k}" if path else str(k)
+                if k == "actions_allowlist":
+                    if isinstance(v, dict) and str(v.get("fix_action", "")).startswith("failed"):
+                        out.append((sub, f"{v.get('fix_action')}: {v.get('detail', '')}".rstrip(": ")))
+                else:
+                    walk(v, "files_item" if key in ("files", "teams_files") else k, sub)
+        elif isinstance(node, str) and (key in _STATUS_KEYS or key == "files_item"):
+            if node.startswith(_FAILED_ACTION_PREFIXES) or node in _FAILED_EXACT_VALUES:
+                out.append((path, node))
+
+    walk(entry, None, "")
+    return out
+
+
+_ATTENTION_FILE_ACTIONS = frozenset({"block_customized", "teams_updated_block_customized"})
+_ATTENTION_ALLOWLIST = frozenset({"local_only", "selected_missing", "actions_disabled", "repo_not_enabled"})
+_ATTENTION_SA = frozenset({"expiring", "expired", "no_credentials", "missing", "drift"})
+
+
+def entry_attention(entry: dict[str, Any]) -> list[tuple[str, str]]:
+    """(where, what) for things that are not failures but need a person (app missing, Actions allowlist
+    incomplete, hand-edited IaC step, ...). Steps already listed by entry_problems are left out."""
+    out: list[tuple[str, str]] = []
+    app = entry.get("workflow_app") or {}
+    if app.get("installed") is False:
+        out.append(("workflow_app", f"not installed ({app.get('status') or 'missing'})"))
+    repo = entry.get("veracode_repo") or {}
+    if repo.get("present") is False:
+        out.append(("veracode_repo", str(repo.get("status") or "missing")))
+    allow = entry.get("actions_allowlist") or {}
+    if allow.get("status") in _ATTENTION_ALLOWLIST:
+        out.append(("actions_allowlist", f"{allow['status']}: {allow.get('detail', '')}".rstrip(": ")))
+    teams = entry.get("teams_injection") or {}
+    if teams.get("action") == "repo_not_ready":
+        out.append(("teams_injection", "repo_not_ready"))
+    for section, key in (("teams_injection", "files"), ("fix_repos", "teams_files")):
+        files = (entry.get(section) or {}).get(key) or {}
+        out.extend((f"{section}.{key}.{f}", a) for f, a in files.items() if a in _ATTENTION_FILE_ACTIONS)
+    yml = entry.get("veracode_yml_update") or {}
+    if yml.get("action") in ("repo_not_found", "repo_empty"):
+        out.append(("veracode_yml_update", str(yml["action"])))
+    sa = entry.get("veracode_service_account") or {}
+    if sa.get("status") in _ATTENTION_SA:
+        out.append(("veracode_service_account", str(sa["status"])))
+    secrets = entry.get("secrets") or {}
+    if secrets.get("status") in ("all_missing", "partial", "skipped"):
+        out.append(("secrets", str(secrets.get("detail") or secrets["status"])))
+    failed_paths = {where for where, _ in entry_problems(entry)}
+    return [(w, a) for w, a in out if w not in failed_paths]
+
+
+def _problem_kind(org: str, where: str, what: str) -> str:
+    """The same problem on different orgs groups together: the org name and PR numbers are generalised."""
+    text = " ".join(f"{where}: {what}".split())
+    if org:
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(org)}(?![A-Za-z0-9])", "{org}", text, flags=re.IGNORECASE)
+    text = re.sub(r"/pull/\d+", "/pull/N", text)
+    text = re.sub(r',?\s*"documentation_url"\s*:\s*"[^"]*"', "", text)
+    return text[:300]
+
+
+def write_run_summary(
+    outdir: Path,
+    stamp: str,
+    entries: list[dict[str, Any]],
+    summary_text: str = "",
+    pr_rows: list[list[str]] | None = None,
+) -> tuple[Path, int, int]:
+    """Write run_summary_<stamp>.txt (problems grouped by kind, then per org) and run_problems_<stamp>.csv.
+    Returns (summary path, failed orgs, orgs needing attention)."""
+    latest: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        if isinstance(e, dict) and e.get("org"):
+            latest[str(e["org"])] = e
+    rows: list[list[str]] = []
+    for org, e in latest.items():
+        log = " | ".join(e.get("log_problems") or [])
+        rows += [[org, "failed", w, a, log] for w, a in entry_problems(e)]
+        rows += [[org, "attention", w, a, ""] for w, a in entry_attention(e)]
+    for org, _repo, file, note in pr_rows or []:
+        rows.append([org, "attention", f"pull_request.{file}", f"main requires PRs - merge {note}", ""])
+
+    def grouped(kind: str) -> list[str]:
+        groups: dict[str, list[str]] = {}
+        for org, k, w, a, _ in rows:
+            if k == kind:
+                orgs = groups.setdefault(_problem_kind(org, w, a), [])
+                if org not in orgs:
+                    orgs.append(org)
+        lines: list[str] = []
+        for text, orgs in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            lines.append(f"  [{len(orgs)} org{'s' if len(orgs) != 1 else ''}] {text}")
+            lines += [f"      {o}" for o in sorted(orgs)]
+        return lines
+
+    failed = sorted({r[0] for r in rows if r[1] == "failed"})
+    attention = sorted({r[0] for r in rows if r[1] == "attention"})
+    out = [f"Run {stamp}: {len(latest)} org(s) in the report, {len(failed)} failed, {len(attention)} need attention", ""]
+    if summary_text.strip():
+        out += [summary_text.strip("\n"), ""]
+    out.append(f"FAILED: {len(failed)} org(s)" + (" - fix the cause, then re-run with the same flags plus --continue"
+                                                   if failed else ""))
+    out += grouped("failed") + [""]
+    out.append(f"NEEDS ATTENTION (not failures): {len(attention)} org(s)")
+    out += grouped("attention") + [""]
+    if failed:
+        out.append("FAILED ORGS (each problem and the org's error lines from the run)")
+        for org in failed:
+            out.append(f"  {org}")
+            out += [f"    {w}: {a}" for o, k, w, a, _ in rows if o == org and k == "failed"]
+            out += [f"    log: {ln}" for ln in latest.get(org, {}).get("log_problems") or []]
+        out.append("")
+    summary_path = outdir / f"run_summary_{stamp}.txt"
+    _atomic_write_text(summary_path, "\n".join(out))
+    write_csv(outdir / f"run_problems_{stamp}.csv", ["organization", "type", "where", "detail", "log"], rows)
+    return summary_path, len(failed), len(attention)
+
+
+class _Tee:
+    def __init__(self, *streams: Any) -> None:
+        self.streams = streams
+
+    def write(self, text: str) -> int:
+        for stream in self.streams:
+            stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        for stream in self.streams:
+            stream.flush()
 
 
 def checkpoint_meta_for(apply: bool, actions: list[str]) -> dict[str, Any]:
@@ -5614,6 +5752,8 @@ def process_org(
             buf.add(f"  Team->workspace link error: {str(exc)[:80]}")
 
     # --- Write report + checkpoint --------------------------------------------
+    if buf.problem_lines:
+        entry["log_problems"] = buf.problem_lines[-20:]
     with ctx.report_lock:
         append_report_entry(ctx.report_path, entry)
 
@@ -6337,6 +6477,9 @@ def main() -> None:
                         future.result()
                     except Exception as exc:
                         tprint(f"[ERROR] Unhandled exception for org {org_name}: {exc}")
+                        with ctx.report_lock:
+                            append_report_entry(ctx.report_path, {"org": org_name, "error": f"unhandled exception: {exc}",
+                                                                  "log_problems": org_buf.problem_lines[-20:]})
                         with ctx.stats_lock:
                             ctx.stats.orgs_raised += 1
                         record_org_result(ctx, org_name, failed=True)
@@ -6356,6 +6499,8 @@ def main() -> None:
                     process_org(org, idx, ctx, _cached_clone_dir)
                 except Exception as exc:  # one broken org must not stop the run
                     tprint(f"[ERROR] Unhandled exception for org {org}: {exc}")
+                    with ctx.report_lock:
+                        append_report_entry(ctx.report_path, {"org": org, "error": f"unhandled exception: {exc}"})
                     with ctx.stats_lock:
                         ctx.stats.orgs_raised += 1
                     record_org_result(ctx, org, failed=True)
@@ -6405,6 +6550,9 @@ def main() -> None:
     st.end_time = datetime.now()
     duration_str = str(st.end_time - st.start_time).split(".")[0]
 
+    summary_out = io.StringIO()
+    real_stdout = sys.stdout
+    sys.stdout = _Tee(real_stdout, summary_out)
     print(f"\n{'=' * 70}")
     print("EXECUTION SUMMARY")
     print(f"{'=' * 70}")
@@ -6511,6 +6659,7 @@ def main() -> None:
     print(" - orgs.txt")
     print(" - teams_map.csv")
     print(f" - audit_report_{run_timestamp}.json (this run)")
+    print(f" - run_summary_{run_timestamp}.txt, run_problems_{run_timestamp}.csv (this run's errors, by kind and by org)")
     print(" - missing_veracode_repo.csv")
     print(" - missing_workflow_app.csv")
     print(" - manual_install_links.csv")
@@ -6525,6 +6674,17 @@ def main() -> None:
         print(f"\n  Note: {len(ctx.missing_repo_rows)} org(s) have missing repos, "
               f"{len(ctx.missing_app_rows)} org(s) need app installation")
         print("    See CSV files above for details and actions needed.")
+    sys.stdout = real_stdout
+
+    try:
+        report_entries = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+        summary_path, failed_n, attention_n = write_run_summary(
+            outdir, run_timestamp, report_entries if isinstance(report_entries, list) else [],
+            summary_out.getvalue(), pr_fallback_rows,
+        )
+        print(f"\nRun summary: {failed_n} failed org(s), {attention_n} need attention - {summary_path}")
+    except (OSError, ValueError) as exc:
+        print(f"\n[WARNING] Could not write the run summary: {exc}")
 
     failures = run_failure_count(st, do_apply_repo)
     if interrupted:

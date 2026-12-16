@@ -380,6 +380,8 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`actions_allowlist_issues.csv`|Orgs whose Actions policy still blocks required Veracode actions.|
 |`expiring_service_accounts.csv`|Dry-run SA audit: missing, drifted, expired, or expiring per-org service accounts.|
 |`checkpoint.json`|Resume state for `--continue`.|
+|`run_summary_<ts>.txt`|This run's execution summary, each failure grouped by kind with the orgs it hit, what needs a person but isn't a failure (app not installed, Actions allowlist incomplete, hand-edited IaC step, PRs to merge), and each failed org with its error lines.|
+|`run_problems_<ts>.csv`|One row per org and problem: `organization,type(failed/attention),where,detail,log`.|
 
 |Report field|Values|
 |---|---|
@@ -389,6 +391,7 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`veracode_team_platform.action`|`created`, `already_exists`, `error`|
 |`teams_injection.action`|`teams_updated_<N>_files`, `teams_kept_existing_<N>_files`, `teams_already_current`, `no_workflow_files_found`, `repo_not_ready`, `error:<msg>`|
 |`teams_injection.files.<file>`|`converted` / `block_upgraded` / `block_customized` / `teams_updated_block_customized` (IaC), `teams_updated`, `kept_existing`, `already_current`, `not_found`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value`, `invalid_yaml`, `failed:<status>`, `error:<msg>`|
+|`log_problems`|The org's error/warning lines from the run.|
 |`teams_injection.existing`|Teams each file had before the run (files without teams omitted).|
 |`veracode_service_account.action` / `.status`|Apply: `created`, `updated`, `already_current`, `skipped_no_team`, `team_not_found`, `error` (`credentials_action: fresh_skipped` when skipped by `--rotate-expiring-days`). Dry run: `ok`, `expiring`, `expired`, `no_credentials`, `missing`, `drift`, `error`|
 |`secrets.status`|Apply: `set`, `partial`, `skipped_fresh`, `skipped`, `error`. Dry run: `all_exist`, `all_missing`, `partial`, `no_permission`|
