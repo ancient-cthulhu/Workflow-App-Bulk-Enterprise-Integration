@@ -12,7 +12,7 @@ New to this tool? Follow the step-by-step guide that matches your scope:
 |---|---|---|
 |Roll out across a GitHub Enterprise (or central platform team)|[Enterprise Onboarding Guide](onboarding-guide/enterprise-onboarding-guide.md)|`--enterprise` discovery -> reviewed `rollout-orgs.txt`|
 |Roll out to one org or a known list of orgs|[Per-Org Onboarding Guide](onboarding-guide/per-org-onboarding-guide.md)|Scoped strictly to your `orgs.txt`|
-|Ongoing new-org onboarding + monthly key rotation|[examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml)|Unattended GitHub Actions cron|
+|Onboard new orgs + rotate service account keys|[examples/onboard-new-orgs.yml](examples/onboard-new-orgs.yml), [examples/rotate-keys.yml](examples/rotate-keys.yml)|Unattended GitHub Actions cron|
 
 -----
 
@@ -278,11 +278,18 @@ Step outputs for later steps: `cli_exit_code` (last scan's raw code), `policy_pa
 
 ## Automated Ongoing Maintenance
 
-Copy [examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml) into `.github/workflows/` of a central platform repo to run unattended on a monthly schedule (plus manual dry-run / apply triggers):
+Copy both workflows into `.github/workflows/` of a central platform repo that holds `script.py`, `requirements.txt` and your `veracode.yml`:
 
-- Automatically onboards newly created enterprise orgs where the PAT is an owner (`--import-repo --fix-actions-allowlist --set-teams-auto --create-teams --set-secrets --provision-service-accounts --link-teams-to-workspaces`).
-- Rotates only per-org Veracode service account keys expiring within 30 days (`--rotate-expiring-days 30`), leaving healthy orgs untouched.
-- Uploads `out/` audit reports and CSVs (including `manual_install_links.csv` for any newly added orgs that still need `veracode-workflow-app` installed manually) as workflow artifacts.
+|Workflow|Schedule|What it does|
+|---|---|---|
+|[onboard-new-orgs.yml](examples/onboard-new-orgs.yml)|Daily|Read-only dry run (`--enterprise` when `ENTERPRISE_SLUG` is set, else the PAT user's orgs), then onboards only orgs that need it (no `veracode` repo, or Veracode secrets missing). Onboarded orgs are not touched. A PAT can't install GitHub Apps: install `veracode-workflow-app` from `manual_install_links.csv` in the artifact.|
+|[rotate-keys.yml](examples/rotate-keys.yml)|Weekly|Rotates per-org service account keys that are missing, expired or expire within 30 days, on orgs with a `veracode` repo. Leaves fresh keys, agent tokens and the IaC workflow alone.|
+
+- **Secrets:** `VERACODE_ROLLOUT_PAT` (classic PAT of an owner of every org with `admin:org`, `repo`, `workflow`, plus `read:enterprise` for `ENTERPRISE_SLUG`; SSO-authorized per org), `VERACODE_API_ID`, `VERACODE_API_KEY`. Onboarding needs a human Veracode Administrator (SCA workspaces, agent tokens, team links); rotation also works with an API service account with the Admin API role. Neither workflow can renew its own keys: renew them before they expire.
+- **Variables:** `VERACODE_SA_EMAIL_TEMPLATE`, `ENTERPRISE_SLUG` (optional), and `VERACODE_SA_USERNAME_TEMPLATE`, which must be the username template the orgs were onboarded with; both workflows stop if it is not set. An account already in the org's team under another name blocks creation anyway (see [Per-Org Service Accounts](#per-org-service-accounts---provision-service-accounts)).
+- **Exclusions:** orgs listed in `exclude-orgs.txt` (one per line, `#` comments) at the repo root are never onboarded or rotated.
+- **Manual runs:** both default to read-only (the step summary lists the orgs it would onboard, or the key audit); tick `apply` to make changes.
+- Run summaries are shown in the job summary; `out/` folders are uploaded as artifacts.
 
 -----
 
