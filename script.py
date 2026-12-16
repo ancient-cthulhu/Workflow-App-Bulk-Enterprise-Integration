@@ -1129,7 +1129,7 @@ def entry_problems(entry: dict[str, Any]) -> list[tuple[str, str]]:
 
 _ATTENTION_FILE_ACTIONS = frozenset({"block_customized", "teams_updated_block_customized"})
 _ATTENTION_ALLOWLIST = frozenset({"local_only", "selected_missing", "actions_disabled", "repo_not_enabled"})
-_ATTENTION_SA = frozenset({"expiring", "expired", "no_credentials", "missing", "drift"})
+_ATTENTION_SA = frozenset({"expiring", "expired", "no_credentials", "missing", "drift", "other_name"})
 
 
 def entry_attention(entry: dict[str, Any]) -> list[tuple[str, str]]:
@@ -1156,7 +1156,8 @@ def entry_attention(entry: dict[str, Any]) -> list[tuple[str, str]]:
         out.append(("veracode_yml_update", str(yml["action"])))
     sa = entry.get("veracode_service_account") or {}
     if sa.get("status") in _ATTENTION_SA:
-        out.append(("veracode_service_account", str(sa["status"])))
+        existing = f" (existing: {', '.join(sa['existing'])})" if sa.get("existing") else ""
+        out.append(("veracode_service_account", f"{sa['status']}{existing}"))
     secrets = entry.get("secrets") or {}
     if secrets.get("status") in ("all_missing", "partial", "skipped"):
         out.append(("secrets", str(secrets.get("detail") or secrets["status"])))
@@ -1941,11 +1942,22 @@ def audit_veracode_service_account(
     api_id: str,
     api_key: str,
     log: Callable[[str], None] = tprint,
+    org: str = "",
 ) -> dict[str, Any]:
     try:
         user = _find_veracode_user_by_username(user_name, api_id, api_key, log)
     except VeracodeLookupError as exc:
         return {"user_name": user_name, "team_name": team_name, "status": "error", "error": str(exc)}
+    if user is None and org:
+        try:
+            team_ids = [tid for tid in (_find_veracode_team_by_name(t, api_id, api_key, log=log)
+                                        for t in normalize_teams_for_cli(team_name).split(",") if t) if tid]
+            others = find_other_org_service_accounts(org, user_name, team_ids, api_id, api_key)
+        except VeracodeLookupError as exc:
+            return {"user_name": user_name, "team_name": team_name, "status": "error", "error": str(exc)}
+        if others:
+            return {"user_name": user_name, "team_name": team_name, "status": "other_name", "existing": others,
+                    "expiration_ts": None, "days_remaining": None}
     if user is None:
         return {
             "user_name": user_name,
@@ -2004,6 +2016,31 @@ def audit_veracode_service_account(
     return result
 
 
+def _is_org_service_account_name(user_name: str, org: str) -> bool:
+    """The org name is the whole username, or its first/last part (veracode-sa-acme, sa-gh-acme, acme-ci)."""
+    u, o = user_name.lower(), org.lower()
+    return bool(o) and (u == o or any(u.endswith(d + o) or u.startswith(o + d) for d in "-_."))
+
+
+def find_other_org_service_accounts(
+    org: str,
+    user_name: str,
+    team_ids: list[str],
+    api_id: str,
+    api_key: str,
+) -> list[str]:
+    """Usernames of accounts in the org's team(s) that are named for the org but aren't user_name, e.g.
+    sa-gh-acme when the template now gives veracode-sa-acme. Raises VeracodeLookupError if a search failed."""
+    found: set[str] = set()
+    for tid in team_ids:
+        for user in _veracode_list_all("/api/authn/v2/users/search", "users", api_id, api_key,
+                                       params={"team_id": tid}, what="users of the org's Veracode team"):
+            name = str(user.get("user_name") or "")
+            if name and name.lower() != user_name.lower() and _is_org_service_account_name(name, org):
+                found.add(name)
+    return sorted(found)
+
+
 def ensure_veracode_service_account(
     user_name: str,
     email_address: str,
@@ -2012,7 +2049,11 @@ def ensure_veracode_service_account(
     api_id: str,
     api_key: str,
     log: Callable[[str], None] = tprint,
+    org: str = "",
 ) -> tuple[str | None, str]:
+    """(user_id, action). action "other_name:<a,b>" (no user_id) when the account doesn't exist but the
+    org's team already has an account named for the org: a username template change would otherwise
+    create a second account per org and move the org secrets to it."""
     try:
         existing = _find_veracode_user_by_username(user_name, api_id, api_key, log)
     except VeracodeLookupError:
@@ -2021,6 +2062,17 @@ def ensure_veracode_service_account(
     desired_roles = [{"role_name": r} for r in roles]
     team_ids = [team_id] if isinstance(team_id, str) else list(team_id)
     desired_teams = [{"team_id": t} for t in team_ids]
+
+    if existing is None and org:
+        try:
+            others = find_other_org_service_accounts(org, user_name, team_ids, api_id, api_key)
+        except VeracodeLookupError as exc:
+            log(f"  [ERROR] Could not check for existing service accounts of {org}, not creating '{user_name}': {exc}")
+            return None, "error"
+        if others:
+            log(f"  [ERROR] {org} already has service account(s) {', '.join(others)} - not creating '{user_name}' "
+                f"(use --sa-username-template to match the existing name)")
+            return None, "other_name:" + ",".join(others)
 
     if existing is None:
         payload = {
@@ -5442,13 +5494,14 @@ def process_org(
                             ctx.veracode_api_id,
                             ctx.veracode_api_key,
                             log=buf.add,
+                            org=org,
                         )
                         entry["veracode_service_account"] = sa_audit
                         audit_status = sa_audit.get("status", "error")
                         with ctx.stats_lock:
                             if audit_status == "ok":
                                 ctx.stats.sa_already_current += 1
-                            elif audit_status in ("expiring", "expired", "no_credentials", "missing", "drift"):
+                            elif audit_status in ("expiring", "expired", "no_credentials", "missing", "drift", "other_name"):
                                 ctx.stats.sa_expiring += 1
                             else:
                                 ctx.stats.sa_failed += 1
@@ -5524,8 +5577,26 @@ def process_org(
                                     ctx.veracode_api_id,
                                     ctx.veracode_api_key,
                                     log=buf.add,
+                                    org=org,
                                 )
-                                if not sa_user_id:
+                                if not sa_user_id and sa_action.startswith("other_name:"):
+                                    others = sa_action.split(":", 1)[1]
+                                    entry["veracode_service_account"] = {
+                                        "user_name": sa_username,
+                                        "team_name": platform_teams,
+                                        "action": "exists_under_other_name",
+                                        "existing": others.split(","),
+                                    }
+                                    entry["secrets"] = {
+                                        "status": "error",
+                                        "error": f"Org already has service account(s) {others} - not creating "
+                                                 f"'{sa_username}'; use --sa-username-template to match",
+                                    }
+                                    with ctx.stats_lock:
+                                        ctx.stats.sa_failed += 1
+                                        ctx.stats.secrets_fail += 1
+                                    sa_ready = False
+                                elif not sa_user_id:
                                     entry["veracode_service_account"] = {
                                         "user_name": sa_username,
                                         "email": sa_email,

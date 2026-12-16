@@ -10,7 +10,7 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 2. **Discover & dry run**: Pull the enterprise org list and review it (read-only)
 3. **Pilot 1 org**: Run the full command on a single org, install `veracode-workflow-app`, and verify a real scan
 4. **Roll out**: Apply to your reviewed org list in parallel, then install `veracode-workflow-app` from `out/manual_install_links.csv`
-5. **Verify & automate**: Confirm audit reports and enable monthly maintenance/rotation
+5. **Verify & automate**: Confirm audit reports and enable the onboarding and key rotation workflows
 
 -----
 
@@ -170,12 +170,11 @@ Check the output CSVs in `out/`:
 
 ## Step 5: Ongoing Maintenance & Automation
 
-### Option A: Unattended Monthly Maintenance (Recommended)
+### Option A: Unattended Workflows (Recommended)
 
-Copy [examples/scheduled-maintenance.yml](../examples/scheduled-maintenance.yml) into `.github/workflows/` of a central platform repo and configure your PAT + Veracode secrets. On the 1st of every month it automatically:
-- Onboards any new orgs added to your enterprise where the PAT has owner rights (`--import-repo --fix-actions-allowlist --set-teams-auto --create-teams --set-secrets --provision-service-accounts --link-teams-to-workspaces`),
-- Rotates only per-org Veracode service account keys expiring within 30 days (`--rotate-expiring-days 30`), leaving healthy orgs untouched, and
-- Uploads `out/` (including `manual_install_links.csv` for any newly onboarded orgs) as a workflow artifact.
+Copy [examples/onboard-new-orgs.yml](../examples/onboard-new-orgs.yml) and [examples/rotate-keys.yml](../examples/rotate-keys.yml) into `.github/workflows/` of a central platform repo and set the secrets and variables listed at the top of each file (see [Automated Ongoing Maintenance](../README.md#automated-ongoing-maintenance)):
+- **Daily:** onboards orgs that aren't onboarded yet; already onboarded orgs are not touched. Install `veracode-workflow-app` on new orgs from `manual_install_links.csv` in the artifact.
+- **Weekly:** rotates only per-org service account keys that are missing, expired or expire within 30 days.
 
 ### Option B: Manual Operations Quick Reference
 

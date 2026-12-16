@@ -12,7 +12,7 @@ New to this tool? Follow the step-by-step guide that matches your scope:
 |---|---|---|
 |Roll out across a GitHub Enterprise (or central platform team)|[Enterprise Onboarding Guide](onboarding-guide/enterprise-onboarding-guide.md)|`--enterprise` discovery -> reviewed `rollout-orgs.txt`|
 |Roll out to one org or a known list of orgs|[Per-Org Onboarding Guide](onboarding-guide/per-org-onboarding-guide.md)|Scoped strictly to your `orgs.txt`|
-|Ongoing new-org onboarding + monthly key rotation|[examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml)|Unattended GitHub Actions cron|
+|Onboard new orgs + rotate service account keys|[examples/onboard-new-orgs.yml](examples/onboard-new-orgs.yml), [examples/rotate-keys.yml](examples/rotate-keys.yml)|Unattended GitHub Actions cron|
 
 -----
 
@@ -238,6 +238,7 @@ Searches `/api/authn/v2/teams` for an exact name match and creates the team if m
 Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns it to the org's resolved team, generates fresh HMAC credentials (`POST /api/authn/v2/api_credentials/user_id/{user_id}`), smoke-tests them (`GET /api/authn/v2/users/self`), and encrypts them straight into `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets (never written to disk or reports).
 
 - **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template`: one shared address (Veracode allows the same email on several users; usernames stay unique) or a template such as `appsec+veracode-{org}@company.com`; Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
+- **Existing accounts:** Before creating an account, the org's team is searched for an account already named for the org under another name (for example `sa-gh-acme` when the template gives `veracode-sa-acme`). If one exists, nothing is created and the org fails with `exists_under_other_name` (dry-run audit: `other_name`), so a changed `--sa-username-template` never creates a second account per org. Set the template to the existing name, or remove the old account.
 - **Roles:** Defaults to `uploadapi,apisubmitanyscan,resultsapi` (`--sa-roles`), scoped strictly to the org's team (no `noteamrestrictionapi`). Startup validation checks these against `GET /api/authn/v2/roles` and warns on mismatches.
 - **Expiration-aware rotation & dry-run audit:** Pass `--rotate-expiring-days 30` to inspect `GET /api/authn/v2/api_credentials/user_id/{user_id}` (`expiration_ts`) and rotate only missing, expired, or expiring keys (fresh orgs with existing secrets are untouched). In `--dry-run`, `--provision-service-accounts` or `--rotate-expiring-days N` writes `out/expiring_service_accounts.csv`.
 
@@ -277,11 +278,18 @@ Step outputs for later steps: `cli_exit_code` (last scan's raw code), `policy_pa
 
 ## Automated Ongoing Maintenance
 
-Copy [examples/scheduled-maintenance.yml](examples/scheduled-maintenance.yml) into `.github/workflows/` of a central platform repo to run unattended on a monthly schedule (plus manual dry-run / apply triggers):
+Copy both workflows into `.github/workflows/` of a central platform repo that holds `script.py`, `requirements.txt` and your `veracode.yml`:
 
-- Automatically onboards newly created enterprise orgs where the PAT is an owner (`--import-repo --fix-actions-allowlist --set-teams-auto --create-teams --set-secrets --provision-service-accounts --link-teams-to-workspaces`).
-- Rotates only per-org Veracode service account keys expiring within 30 days (`--rotate-expiring-days 30`), leaving healthy orgs untouched.
-- Uploads `out/` audit reports and CSVs (including `manual_install_links.csv` for any newly added orgs that still need `veracode-workflow-app` installed manually) as workflow artifacts.
+|Workflow|Schedule|What it does|
+|---|---|---|
+|[onboard-new-orgs.yml](examples/onboard-new-orgs.yml)|Daily|Read-only dry run (`--enterprise` when `ENTERPRISE_SLUG` is set, else the PAT user's orgs), then onboards only orgs that need it (no `veracode` repo, or Veracode secrets missing). Onboarded orgs are not touched. A PAT can't install GitHub Apps: install `veracode-workflow-app` from `manual_install_links.csv` in the artifact.|
+|[rotate-keys.yml](examples/rotate-keys.yml)|Weekly|Rotates per-org service account keys that are missing, expired or expire within 30 days, on orgs with a `veracode` repo. Leaves fresh keys, agent tokens and the IaC workflow alone.|
+
+- **Secrets:** `VERACODE_ROLLOUT_PAT` (classic PAT of an owner of every org with `admin:org`, `repo`, `workflow`, plus `read:enterprise` for `ENTERPRISE_SLUG`; SSO-authorized per org), `VERACODE_API_ID`, `VERACODE_API_KEY`. Onboarding needs a human Veracode Administrator (SCA workspaces, agent tokens, team links); rotation also works with an API service account with the Admin API role. Neither workflow can renew its own keys: renew them before they expire.
+- **Variables:** `VERACODE_SA_EMAIL_TEMPLATE`, `ENTERPRISE_SLUG` (optional), and `VERACODE_SA_USERNAME_TEMPLATE`, which must be the username template the orgs were onboarded with; both workflows stop if it is not set. An account already in the org's team under another name blocks creation anyway (see [Per-Org Service Accounts](#per-org-service-accounts---provision-service-accounts)).
+- **Exclusions:** orgs listed in `exclude-orgs.txt` (one per line, `#` comments) at the repo root are never onboarded or rotated.
+- **Manual runs:** both default to read-only (the step summary lists the orgs it would onboard, or the key audit); tick `apply` to make changes.
+- Run summaries are shown in the job summary; `out/` folders are uploaded as artifacts.
 
 -----
 
@@ -393,7 +401,7 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`teams_injection.files.<file>`|`converted` / `block_upgraded` / `block_customized` / `teams_updated_block_customized` (IaC), `teams_updated`, `kept_existing`, `already_current`, `not_found`, `action_step_not_found`, `uploadandscan_step_not_found`, `unrecognized_teams_value`, `invalid_yaml`, `failed:<status>`, `error:<msg>`|
 |`log_problems`|The org's error/warning lines from the run.|
 |`teams_injection.existing`|Teams each file had before the run (files without teams omitted).|
-|`veracode_service_account.action` / `.status`|Apply: `created`, `updated`, `already_current`, `skipped_no_team`, `team_not_found`, `error` (`credentials_action: fresh_skipped` when skipped by `--rotate-expiring-days`). Dry run: `ok`, `expiring`, `expired`, `no_credentials`, `missing`, `drift`, `error`|
+|`veracode_service_account.action` / `.status`|Apply: `created`, `updated`, `already_current`, `skipped_no_team`, `team_not_found`, `exists_under_other_name`, `error` (`credentials_action: fresh_skipped` when skipped by `--rotate-expiring-days`). Dry run: `ok`, `expiring`, `expired`, `no_credentials`, `missing`, `other_name`, `drift`, `error`|
 |`secrets.status`|Apply: `set`, `partial`, `skipped_fresh`, `skipped`, `error`. Dry run: `all_exist`, `all_missing`, `partial`, `no_permission`|
 |`veracode_team_workspace_link.action`|`linked`, `already_linked`, `workspace_not_found`, `team_not_found`, `error`|
 |`veracode_yml_update.action`|`updated_with_backup`, `already_current`, `created`, `repo_not_found`, `repo_empty`, `backup_failed:<status>`, `invalid_yaml`, `put_failed:<status>`|
