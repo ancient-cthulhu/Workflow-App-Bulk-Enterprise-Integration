@@ -512,6 +512,9 @@ class RunStats:
     actions_fix_failed: int = 0
     actions_missing: int = 0
     actions_no_permission: int = 0
+    prs_merged: int = 0
+    prs_not_merged: int = 0
+    merge_rules_blocked: int = 0
     orgs_failed: int = 0      # orgs with at least one failed step (retried by --continue)
     orgs_raised: int = 0      # orgs whose processing raised an unhandled exception
 
@@ -566,6 +569,8 @@ class RunContext:
     overwrite_teams: bool = False
     secret_visibility: str = "selected"
     do_fix_actions_allowlist: bool = False
+    bulk_author: str | None = None
+    merge_rules_rows: list[list[str]] = field(default_factory=list)
     do_provision_sa: bool = False
     do_audit_sa: bool = False
     do_skip_agent_token: bool = False
@@ -1158,6 +1163,9 @@ def entry_attention(entry: dict[str, Any]) -> list[tuple[str, str]]:
     if sa.get("status") in _ATTENTION_SA:
         existing = f" (existing: {', '.join(sa['existing'])})" if sa.get("existing") else ""
         out.append(("veracode_service_account", f"{sa['status']}{existing}"))
+    rules = entry.get("merge_rules") or {}
+    if rules.get("status") == "blocked" and not entry.get("pr_merge"):
+        out.append(("merge_rules", f"Bulk can't merge its own PR: {merge_rules_summary(rules)}"))
     secrets = entry.get("secrets") or {}
     if secrets.get("status") in ("all_missing", "partial", "skipped"):
         out.append(("secrets", str(secrets.get("detail") or secrets["status"])))
@@ -3757,6 +3765,7 @@ PR_BRANCH = "veracode-bulk-integration"
 _CONTENTS_URL_RE = re.compile(r"^(?P<base>.+)/repos/(?P<org>[^/]+)/(?P<repo>[^/]+)/contents/(?P<path>.+)$")
 _pr_lock = threading.Lock()
 _pr_branch_ready: set[str] = set()  # org/repo branches prepared this run (never reset twice)
+_pr_writes: dict[str, dict[str, str]] = {}  # org/repo -> {path: blob sha committed to PR_BRANCH this run}
 pr_fallback_rows: list[list[str]] = []  # [org, repo, file, pr_url_or_note]
 
 
@@ -3813,6 +3822,15 @@ def put_contents(url: str, token: str, payload: dict[str, Any],
     if r_put.status_code not in (200, 201):
         log(f"  [{org}] {path}: main requires a PR and commit to '{PR_BRANCH}' failed: HTTP {r_put.status_code}")
         return r_put
+    try:
+        put_body = r_put.json() or {}
+    except ValueError:
+        put_body = {}
+    content = put_body.get("content") if isinstance(put_body, dict) else None
+    blob = str((content.get("sha") if isinstance(content, dict)
+                else put_body.get("sha") if isinstance(put_body, dict) else "") or "")
+    with _pr_lock:
+        _pr_writes.setdefault(key, {})[path] = blob
 
     if open_pr:
         note = open_pr.get("html_url", "")
@@ -3837,6 +3855,198 @@ def put_contents(url: str, token: str, payload: dict[str, Any],
     with _pr_lock:
         pr_fallback_rows.append([org, repo, path, note])
     return r_put
+
+
+# ---------------------------------------------------------------------------
+# Branch rules on the veracode repo's main: what stops Bulk merging its own PR, and the merge
+# ---------------------------------------------------------------------------
+# Rule types that hold a PR back. "Changes must be made through a pull request" alone (0 approvals) does not:
+# Bulk opens its PR and merges it. GitHub lets a bypass actor ("For pull requests only") merge past all of these.
+_RULE_NEEDS = {
+    "required_status_checks": "status checks",
+    "merge_queue": "a merge queue",
+    "required_deployments": "deployments",
+    "code_scanning": "code scanning results",
+    "workflows": "required workflows",
+    "update": "restricted updates",
+}
+_CAN_BYPASS = ("always", "pull_requests_only", "exempt")
+_RULE_SOURCES = {"Organization": "org", "Repository": "repo", "Enterprise": "enterprise"}
+
+
+def _pr_rule_needs(params: dict[str, Any]) -> list[str]:
+    needs = []
+    n = int(params.get("required_approving_review_count") or 0)
+    if n:
+        needs.append(f"{n} approving review{'s' if n != 1 else ''}")
+    if params.get("require_code_owner_review"):
+        needs.append("code owner review")
+    if params.get("require_last_push_approval") and not n:
+        needs.append("approval of the last push")
+    return needs
+
+
+def check_merge_rules(api_base: str, org: str, repo: str, token: str, app_slug: str | None = None) -> dict[str, Any]:
+    """Rules on main that hold back a PR Bulk opens. status: none (no PR needed), pr_merge (a PR is needed and
+    Bulk can merge it), blocked (rules list what is missing), repo_not_found, error."""
+    rp = f"{api_base}/repos/{org}/{repo}"
+    r = request("GET", f"{rp}/rules/branches/main", token, params={"per_page": 100})
+    if r.status_code == 404:
+        return {"status": "repo_not_found", "rules": []}
+    if r.status_code != 200:
+        return {"status": "error", "rules": [], "error": f"rules for main: HTTP {r.status_code}"}
+    found: dict[Any, dict[str, Any]] = {}
+    listed = r.json()
+    for rule in listed if isinstance(listed, list) else []:
+        rid = rule.get("ruleset_id")
+        e = found.setdefault(rid, {"source": _RULE_SOURCES.get(rule.get("ruleset_source_type") or "", "repo"),
+                                   "id": rid, "name": f"#{rid}", "pr_required": False, "needs": []})
+        kind = rule.get("type")
+        if kind == "pull_request":
+            e["pr_required"] = True
+            e["needs"] += _pr_rule_needs(rule.get("parameters") or {})
+        elif kind in _RULE_NEEDS:
+            e["needs"].append(_RULE_NEEDS[kind])
+    rules: list[dict[str, Any]] = []
+    for e in found.values():
+        if not e["pr_required"] and not e["needs"]:
+            continue
+        e["bypass"] = None
+        rs = request("GET", f"{rp}/rulesets/{e['id']}", token)
+        if rs.status_code == 200:
+            e["name"] = str(rs.json().get("name") or e["name"])
+            e["bypass"] = rs.json().get("current_user_can_bypass")
+        e["blocks_merge"] = bool(e["needs"]) and e["bypass"] not in _CAN_BYPASS
+        rules.append(e)
+
+    cp = request("GET", f"{rp}/branches/main/protection", token)
+    if cp.status_code == 200:
+        prot = cp.json() or {}
+        e = {"source": "classic", "id": None, "name": "branch protection", "pr_required": False, "needs": [],
+             "bypass": None}
+        reviews = prot.get("required_pull_request_reviews")
+        if reviews:
+            e["pr_required"] = True
+            allowed = [a.get("slug") for a in (reviews.get("bypass_pull_request_allowances") or {}).get("apps") or []]
+            e["bypass"] = "pull_requests_only" if app_slug and app_slug in allowed else None
+            if not e["bypass"]:
+                e["needs"] += _pr_rule_needs(reviews)
+        checks = prot.get("required_status_checks") or {}
+        if checks.get("contexts") or checks.get("checks"):
+            e["needs"].append("status checks")
+        restrictions = prot.get("restrictions")
+        if restrictions and app_slug and app_slug not in [a.get("slug") for a in restrictions.get("apps") or []]:
+            e["needs"].append("push restrictions")
+        if e["pr_required"] or e["needs"]:
+            e["blocks_merge"] = bool(e["needs"])
+            rules.append(e)
+    elif cp.status_code not in (404,):
+        rules.append({"source": "classic", "id": None, "name": "branch protection", "pr_required": False,
+                      "needs": [], "bypass": None, "blocks_merge": False, "unread": f"HTTP {cp.status_code}"})
+
+    if any(x.get("blocks_merge") for x in rules):
+        status = "blocked"
+    elif any(x["pr_required"] or x["needs"] for x in rules):
+        status = "pr_merge"
+    else:
+        status = "none"
+    return {"status": status, "rules": rules}
+
+
+def merge_rules_summary(check: dict[str, Any]) -> str:
+    """One line per blocking rule, e.g. "org ruleset 'Protect main' needs 1 approving review, status checks"."""
+    parts = []
+    for e in check.get("rules") or []:
+        if e.get("blocks_merge"):
+            where = "classic branch protection" if e["source"] == "classic" else f"{e['source']} ruleset '{e['name']}'"
+            parts.append(f"{where} needs {', '.join(e['needs'])}")
+    return "; ".join(parts)
+
+
+def note_pr_merge(org: str, merged: dict[str, Any]) -> None:
+    """pr_fallbacks.csv: drop the veracode repo's rows once Bulk merged its PR, or add why it didn't.
+    Rows for other repos stay as they are."""
+    with _pr_lock:
+        if merged.get("action") == "merged":
+            pr_fallback_rows[:] = [r for r in pr_fallback_rows if (r[0], r[1]) != (org, INTEGRATION_REPO_NAME)]
+        elif merged.get("action") == "not_merged":
+            for r in pr_fallback_rows:
+                if (r[0], r[1]) == (org, INTEGRATION_REPO_NAME):
+                    r[3] = f"{r[3]} (not merged: {merged['reason']})"
+
+
+def _merge_refusal(r: requests.Response) -> str:
+    try:
+        msg = str((r.json() or {}).get("message") or "")
+    except ValueError:
+        msg = r.text or ""
+    lines = [ln.strip() for ln in msg.splitlines() if ln.strip() and ln.strip() != "Repository rule violations found"]
+    return "; ".join(lines)[:300] or f"HTTP {r.status_code}"
+
+
+def merge_bulk_pr(
+    api_base: str, org: str, repo: str, token: str, writes: dict[str, str], author: str | None,
+    log: Callable[[str], None] = tprint,
+) -> dict[str, Any]:
+    """Merge Bulk's open PR (PR_BRANCH into main) when it holds only Bulk's commits and, for every file this run
+    committed, exactly that content. GitHub's rules decide the rest: a refusal is returned with its reasons."""
+    if repo != INTEGRATION_REPO_NAME:
+        raise ValueError(f"Bulk merges PRs only in the {INTEGRATION_REPO_NAME} repo, not {repo}")
+    rp = f"{api_base}/repos/{org}/{repo}"
+    pulls = request("GET", f"{rp}/pulls", token, params={"head": f"{org}:{PR_BRANCH}", "base": "main", "state": "open"})
+    if pulls.status_code != 200 or not pulls.json():
+        return {"action": "no_pr"}
+    pr = pulls.json()[0]
+    number, url, head = pr["number"], pr.get("html_url", ""), pr["head"]["sha"]
+    out: dict[str, Any] = {"pr": url}
+    cmp = request("GET", f"{rp}/compare/main...{head}", token)
+    if cmp.status_code != 200:
+        return {**out, "action": "not_merged", "reason": f"compare main...{PR_BRANCH}: HTTP {cmp.status_code}"}
+    body = cmp.json() or {}
+    if not author:
+        return {**out, "action": "not_merged", "reason": "could not read the GitHub identity Bulk commits as"}
+    others = sorted({(c.get("author") or {}).get("login") or (c.get("commit") or {}).get("author", {}).get("name", "?")
+                     for c in body.get("commits") or []} - {author})
+    if others:
+        return {**out, "action": "not_merged", "reason": f"the PR branch has commits by {', '.join(others)}"}
+    on_branch = {f.get("filename"): f.get("sha") for f in body.get("files") or []}
+    changed = [p for p, sha in writes.items() if sha and p in on_branch and on_branch[p] != sha]
+    if changed:
+        return {**out, "action": "not_merged", "reason": f"{', '.join(changed)} on the PR branch differ from this run's"}
+    if int(body.get("behind_by") or 0):
+        upd = request("PUT", f"{rp}/pulls/{number}/update-branch", token, json={"expected_head_sha": head})
+        if upd.status_code != 202:
+            return {**out, "action": "not_merged", "reason": f"branch is behind main and can't be updated: "
+                                                             f"{_merge_refusal(upd)}"}
+        for _ in range(15):
+            time.sleep(2)
+            now = request("GET", f"{rp}/pulls/{number}", token)
+            if now.status_code == 200 and now.json()["head"]["sha"] != head:
+                head = now.json()["head"]["sha"]
+                break
+        else:
+            return {**out, "action": "not_merged", "reason": "branch update with main did not finish"}
+    for _ in range(5):
+        state = request("GET", f"{rp}/pulls/{number}", token)
+        if state.status_code == 200 and state.json().get("mergeable") is not None:
+            break
+        time.sleep(2)
+    if state.status_code == 200 and state.json().get("mergeable") is False:
+        return {**out, "action": "not_merged", "reason": "merge conflicts with main"}
+    reason = ""
+    for method in ("merge", "squash", "rebase"):
+        r = request("PUT", f"{rp}/pulls/{number}/merge", token, json={"merge_method": method, "sha": head})
+        if r.status_code == 200 and r.json().get("merged"):
+            request("DELETE", f"{rp}/git/refs/heads/{PR_BRANCH}", token)
+            log(f"  [{org}] merged Bulk's PR ({method}): {url}")
+            return {**out, "action": "merged", "method": method}
+        if r.status_code >= 500 or r.status_code == 409:
+            again = request("GET", f"{rp}/pulls/{number}", token)
+            if again.status_code == 200 and again.json().get("merged"):
+                return {**out, "action": "merged", "method": method}
+        reason = reason or _merge_refusal(r)
+    log(f"  [{org}] Bulk's PR was not merged: {reason} - {url}")
+    return {**out, "action": "not_merged", "reason": reason}
 
 
 # ---------------------------------------------------------------------------
@@ -5472,6 +5682,21 @@ def process_org(
         entry["actions_allowlist"] = {"status": "error", "missing": [], "detail": str(exc)[:120]}
         buf.add(f"  Actions allowlist check error: {str(exc)[:80]}")
 
+    try:
+        rules = check_merge_rules(ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token)
+        entry["merge_rules"] = rules
+        if rules["status"] == "blocked":
+            buf.add(f"  [WARNING] main's rules stop Bulk merging its own PR: {merge_rules_summary(rules)}")
+            with ctx.stats_lock:
+                ctx.stats.merge_rules_blocked += 1
+        with ctx.rows_lock:
+            for e in rules["rules"]:
+                ctx.merge_rules_rows.append([org, rules["status"], e["source"], e["name"],
+                                             ", ".join(e["needs"]) or "pull request", str(e.get("bypass") or "")])
+    except Exception as exc:
+        entry["merge_rules"] = {"status": "error", "rules": [], "error": str(exc)[:120]}
+        buf.add(f"  Branch rules check error: {str(exc)[:80]}")
+
     # --- veracode.yml update --------------------------------------------------
     if ctx.do_update_yml and ctx.yml_content and not ctx.do_fix_repos:
         try:
@@ -5869,6 +6094,24 @@ def process_org(
                 ctx.stats.teams_link_failed += 1
             buf.add(f"  Team->workspace link error: {str(exc)[:80]}")
 
+    # --- Merge Bulk's own PR (main requires PRs) -------------------------------
+    pr_key = f"{org}/{INTEGRATION_REPO_NAME}"
+    with _pr_lock:
+        pr_written = _pr_writes.get(pr_key)
+    if pr_written is not None and not ctx.dry_run:
+        try:
+            merged = merge_bulk_pr(ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token, pr_written,
+                                   ctx.bulk_author, log=buf.add)
+        except Exception as exc:
+            merged = {"action": "not_merged", "reason": f"error: {str(exc)[:120]}"}
+        entry["pr_merge"] = merged
+        with ctx.stats_lock:
+            if merged["action"] == "merged":
+                ctx.stats.prs_merged += 1
+            elif merged["action"] == "not_merged":
+                ctx.stats.prs_not_merged += 1
+        note_pr_merge(org, merged)
+
     # --- Write report + checkpoint --------------------------------------------
     if buf.problem_lines:
         entry["log_problems"] = buf.problem_lines[-20:]
@@ -6138,6 +6381,13 @@ def main() -> None:
         sys.exit(1)
 
     api_base = args.api_base.rstrip("/")
+    # Who Bulk's commits come from: its PR is merged only when every commit on it is Bulk's own.
+    bulk_author: str | None = None
+    try:
+        me = request("GET", f"{api_base}/user", token)
+        bulk_author = str(me.json().get("login") or "") or None if me.status_code == 200 else None
+    except Exception as exc:
+        print(f"[WARNING] Could not read the GitHub user Bulk commits as ({exc}); Bulk's PRs are left open this run.")
     web_base = args.web_base.rstrip("/")
 
     do_apply_repo = bool(args.apply and args.import_repo)
@@ -6540,6 +6790,7 @@ def main() -> None:
         overwrite_teams=bool(args.overwrite_teams),
         secret_visibility=args.secret_visibility,
         do_fix_actions_allowlist=do_fix_actions_allowlist,
+        bulk_author=bulk_author,
         do_provision_sa=do_provision_sa,
         do_audit_sa=do_audit_sa,
         do_skip_agent_token=do_skip_agent_token,
@@ -6657,6 +6908,9 @@ def main() -> None:
         _write_or_merge_csv(outdir / "pr_fallbacks.csv", ["organization", "repo", "file", "pull_request"],
                             pr_fallback_rows)
     _write_or_merge_csv(outdir / "actions_allowlist_issues.csv", ["organization", "status", "missing_or_detail"], ctx.actions_allowlist_rows)
+    if ctx.merge_rules_rows:
+        _write_or_merge_csv(outdir / "branch_rules.csv",
+                            ["organization", "status", "source", "rule", "needs", "can_bypass"], ctx.merge_rules_rows)
     if do_audit_sa or ctx.expiring_sa_rows:
         _write_or_merge_csv(
             outdir / "expiring_service_accounts.csv",
@@ -6710,6 +6964,10 @@ def main() -> None:
         np_suffix = "" if st.actions_no_permission == 0 else f", {st.actions_no_permission} unverifiable (no admin:org)"
         print(f"Actions Allowlist: {st.actions_allowed} ok{fixed_suffix}, {st.actions_missing} incomplete{fix_fail_suffix}{np_suffix} "
               f"(see actions_allowlist_issues.csv)")
+
+    if st.prs_merged or st.prs_not_merged or st.merge_rules_blocked:
+        print(f"Bulk PRs        : {st.prs_merged} merged, {st.prs_not_merged} left open; "
+              f"{st.merge_rules_blocked} org(s) with rules Bulk can't get past (see branch_rules.csv)")
 
     if do_create_teams:
         pt_total = st.teams_created_on_platform + st.teams_already_exist_on_platform + st.teams_create_failed_on_platform
@@ -6785,6 +7043,8 @@ def main() -> None:
         prs = sorted({(r[0], r[3]) for r in pr_fallback_rows})
         print(f" - pr_fallbacks.csv ({len(prs)} org(s): main requires PRs - merge them to apply)")
     print(" - actions_allowlist_issues.csv")
+    if ctx.merge_rules_rows:
+        print(" - branch_rules.csv (rules on veracode main and whether they stop Bulk merging its PR)")
     if do_audit_sa or ctx.expiring_sa_rows:
         print(" - expiring_service_accounts.csv")
 
