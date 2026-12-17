@@ -264,6 +264,10 @@ With a `--set-teams-*` flag, replaces the `veracode/container_iac_secrets_scanni
 
 Re-runs upgrade an IaC step that an earlier version of this script wrote to the current one, keeping its `VERACODE_TEAMS` (`block_upgraded`). A step edited by hand is left as it is (`block_customized`).
 
+- **Application profile:** `profile` under `veracode_iac_secrets_scan` (or else `veracode_static_scan`) in the scanned repo's own `veracode.yml` wins over the default `<org>/<repo>`, so a repo mapped to an existing profile doesn't get a second one. The workflow app doesn't pass that value to the IaC workflow, so the step reads the file itself.
+- **Self-hosted runners:** the Veracode CLI installer unpacks into `$TMPDIR` (default `/tmp`) and never deletes it (about 216 MB per run). The step points it at `$RUNNER_TEMP` and removes it. On runners that ran an earlier version, clear the leftovers once: `sudo rm -rf /tmp/veracode-cli.*`.
+- **CLI download:** the install is tried up to 3 times (20 s, then 40 s apart), because tools.veracode.com can answer 5xx and the installer doesn't check its own downloads. After the third failure the step stops with `Veracode CLI installation failed after 3 attempts` and prints `df -h` for the runner temp folder.
+
 Exit codes of the IaC/Secrets step ([Veracode CLI exit codes](https://docs.veracode.com/r/CLI_exit_codes)):
 
 |Exit code|When|

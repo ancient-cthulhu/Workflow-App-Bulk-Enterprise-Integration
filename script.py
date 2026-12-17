@@ -3044,7 +3044,8 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
         env:
           VERACODE_API_KEY_ID: ${{ secrets.VERACODE_API_ID }}
           VERACODE_API_KEY_SECRET: ${{ secrets.VERACODE_API_KEY }}
-          # Application profile used by the static and SCA scans (default: <org>/<repo>).
+          # Application profile used by the static and SCA scans (default: <org>/<repo>); a `profile` under
+          # veracode_iac_secrets_scan or veracode_static_scan in the scanned repo's veracode.yml overrides it.
           VERACODE_APP_NAME: ${{ github.event.client_payload.user_config.profile_name || github.event.client_payload.repository.full_name }}
           # Comma-separated Veracode team names, assigned only when the profile is created.
           # Empty: no --teams; the CLI needs it when the API user is in more than one team.
@@ -3141,26 +3142,42 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           mkdir -p "$RESULTS_DIR" "$POLICY_DIR" "$CACHE_DIR"
 
           # --- Install the Veracode CLI (same source as the action) -------------------
+          # Up to 3 attempts: tools.veracode.com can answer 5xx, and the installer doesn't check its downloads.
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
             CLI="$(native_path "${APPDATA:-}")/veracode/veracode.exe"
-            rm -f "$CLI"
-            if ! powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"; then
-              echo "::error::Veracode CLI Windows installation failed."
+          else
+            CLI_DIR="$BASE_DIR/veracode-cli"
+            # The installer unpacks into $TMPDIR and never deletes it; keep it out of /tmp on self-hosted runners.
+            CLI_TMP="$BASE_DIR/veracode-cli-tmp"
+            CLI="$CLI_DIR/veracode"
+          fi
+          install_cli() {
+            if [ "${RUNNER_OS:-}" = "Windows" ]; then
+              rm -f "$CLI"
+              powershell.exe -NoProfile -Command "Set-ExecutionPolicy AllSigned -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://tools.veracode.com/veracode-cli/install.ps1'))"
+              return
+            fi
+            rm -rf "$CLI_DIR" "$CLI_TMP"
+            mkdir -p "$CLI_DIR" "$CLI_TMP"
+            curl -fsS --connect-timeout 10 --max-time 60 -o "$CLI_TMP/install.sh" https://tools.veracode.com/veracode-cli/install &&
+              (cd "$CLI_DIR" && TMPDIR="$CLI_TMP" sh "$CLI_TMP/install.sh")
+            rm -rf "$CLI_TMP"
+          }
+          for attempt in 1 2 3; do
+            install_cli
+            CLI_OUT="$("$CLI" version 2>/dev/null)" || CLI_OUT=""
+            if [[ "$CLI_OUT" =~ v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Veracode CLI installation failed after 3 attempts: $(esc "$CLI") is missing or doesn't run. See the download (HTTP 5xx) or disk errors above."
+              df -h "$BASE_DIR" 2>/dev/null || true
               SCAN_ERROR=true
               finish unknown 1
             fi
-          else
-            CLI_DIR="$BASE_DIR/veracode-cli"
-            rm -rf "$CLI_DIR"
-            mkdir -p "$CLI_DIR"
-            (cd "$CLI_DIR" && curl -fsS https://tools.veracode.com/veracode-cli/install | sh)
-            CLI="$CLI_DIR/veracode"
-          fi
-          if [ ! -f "$CLI" ]; then
-            echo "::error::Veracode CLI installation failed: $(esc "$CLI") not found."
-            SCAN_ERROR=true
-            finish unknown 1
-          fi
+            echo "::warning::Veracode CLI installation attempt $attempt failed; retrying in $((attempt * 20))s."
+            sleep $((attempt * 20))
+          done
 
           CLI_VERSION="$("$CLI" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
           CLI_VERSION="${CLI_VERSION#v}"
@@ -3172,7 +3189,36 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
           fi
 
           # --- RBAC: link the scan to the application profile and its teams ----------
+          # yml_value FILE SECTION KEY: a one-line scalar directly under a top-level section.
+          yml_value() {
+            awk -v sec="$2" -v key="$3" -v sq="'" '
+              { sub(/\r$/, "") }
+              /^[ \t]*(#|$)/ { next }
+              /^[^ \t]/ { insec = ($0 ~ ("^" sec ":[ \t]*(#.*)?$")); child = -1; next }
+              insec {
+                match($0, /^[ \t]*/); ind = RLENGTH
+                if (child < 0) child = ind
+                if (ind != child || index(substr($0, ind + 1), key ":") != 1) next
+                v = substr($0, ind + length(key) + 2); sub(/^[ \t]+/, "", v)
+                q = substr(v, 1, 1)
+                if (q == "\"") { v = substr(v, 2); sub(/".*$/, "", v) }
+                else if (q == sq) { v = substr(v, 2); gsub(sq sq, "\001", v); sub(sq ".*$", "", v); gsub("\001", sq, v) }
+                else { sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v) }
+                print v; exit
+              }' "$1"
+          }
           APP_NAME="$(trim "${VERACODE_APP_NAME:-}")"
+          # The workflow app doesn't pass a repository's own veracode.yml profile to this workflow.
+          if [ -f veracode.yml ]; then
+            for section in veracode_iac_secrets_scan veracode_static_scan; do
+              REPO_PROFILE="$(trim "$(yml_value veracode.yml "$section" profile)")"
+              if [ -n "$REPO_PROFILE" ]; then
+                echo "Application profile from the repository's veracode.yml ($section.profile)"
+                APP_NAME="$REPO_PROFILE"
+                break
+              fi
+            done
+          fi
           TEAMS="$(printf '%s' "${VERACODE_TEAMS:-}" | tr -d '\r\n' | sed -e 's/[[:space:]]*,[[:space:]]*/,/g' -e 's/,,*/,/g' -e 's/^[[:space:]]*,*//' -e 's/,*[[:space:]]*$//')"
           rbac_args=()
           if [ -n "$APP_NAME" ]; then
@@ -3320,6 +3366,7 @@ _IAC_RBAC_PREVIOUS_BLOCKS = {
     "9d5712083150f425f5f235690a34bcdb2b1d957beffff6c9c756472d995265a7": 210,
     "ab4054625c868db025407cfadb1a2af0da12b19aae2f9f3b06a90b1ad963d2fd": 194,
     "ab78c301697499b14573851a5c1eb7b0ff22b1e0c85d64e0af9feb893e52047c": 212,
+    "ed23a27cb04ae103bfca7fc3ebe18943799dc9410d4138795bddc571175cdbad": 274,
 }
 _IAC_TEAMS_ANY_LINE_RE = re.compile(r"^(?P<ind>[ \t]+)VERACODE_TEAMS:[^\n]*$", re.MULTILINE)
 
@@ -3612,7 +3659,7 @@ def inject_teams_into_workflows(
                         f"not changed, manual review needed.")
                 elif action == "block_customized":
                     log(f"  [{org}] {file_name}: IaC step was edited by hand - not upgraded to the current "
-                        f"Bulk version (exit codes); manual review needed.")
+                        f"Bulk version; manual review needed.")
                 elif action == "kept_existing":
                     kept_count += 1
                     log(f"  [{org}] {file_name}: kept existing teams "
@@ -3629,7 +3676,7 @@ def inject_teams_into_workflows(
         if action == "converted":
             message = f"Convert {file_name} to Veracode CLI with RBAC (app profile and teams)"
         elif action == "block_upgraded":
-            message = f"Upgrade the Veracode CLI step in {file_name} (exit codes)"
+            message = f"Upgrade the Veracode CLI step in {file_name}"
         else:
             message = f"Update teams parameter in {file_name}"
         payload = {
@@ -3673,7 +3720,7 @@ def inject_teams_into_workflows(
                 log(f"  [{org}] {file_name}: upgraded the Veracode CLI step to the current version (teams kept)")
             elif action == "teams_updated_block_customized":
                 log(f"  [{org}] {file_name}: teams updated; the IaC step was edited by hand and was not "
-                    f"upgraded to the current Bulk version (exit codes)")
+                    f"upgraded to the current Bulk version")
         elif r.status_code == 409:
             failed_count += 1
             record(workflow_path, "failed:409")
