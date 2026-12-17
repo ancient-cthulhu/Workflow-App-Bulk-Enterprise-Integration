@@ -219,7 +219,18 @@ The resolved team value (mode, then `--team-prefix`) drives workflow injection, 
 
 ### Protected `main`
 
-When `main` rejects direct commits (branch protection or a ruleset requiring pull requests), the workflow, teams and `veracode.yml` changes go to the `veracode-bulk-integration` branch and one PR per org is opened into `main`. Re-runs reuse the open PR and skip files already on the branch. The PRs are listed in `pr_fallbacks.csv`; merge them to apply.
+When `main` rejects direct commits (branch protection or a ruleset requiring pull requests), the workflow, teams and `veracode.yml` changes go to the `veracode-bulk-integration` branch and one PR per org is opened into `main`. Re-runs reuse the open PR and skip files already on the branch.
+
+Bulk then merges its own PR (merge, else squash, else rebase) when:
+
+- every commit on the branch is Bulk's (the token's user), and every file it committed this run is still what it wrote;
+- GitHub accepts the merge: the rules ask for nothing more than a pull request, or Bulk is on the rule's bypass list.
+
+A branch behind `main` is updated first. Otherwise the PR stays open, with GitHub's reason (e.g. `At least 1 approving review is required`) in `pr_fallbacks.csv` and the run summary.
+
+Every run also reads the rules on the `veracode` repo's `main` (org, repo and enterprise rulesets, classic branch protection) into `branch_rules.csv`: `pr_merge` means Bulk can merge its own PR, `blocked` lists what it can't get past (required reviews, status checks, merge queue, ...).
+
+To let Bulk merge past required reviews or checks, an org admin adds the token's user (or a team or role it has) to the rule's bypass list as **For pull requests only**. With the GitHub App version, `--add-app-bypass` does this for the App.
 
 ### Existing teams
 
@@ -390,6 +401,7 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`missing_workflow_app.csv`|Orgs without `veracode-workflow-app` (or where it is suspended).|
 |`manual_install_links.csv`|Manual install URLs for `veracode-workflow-app`.|
 |`actions_allowlist_issues.csv`|Orgs whose Actions policy still blocks required Veracode actions.|
+|`branch_rules.csv`|Rules on each `veracode` repo's `main`: `pr_merge` (Bulk merges its PR) or `blocked` (what it can't get past).|
 |`expiring_service_accounts.csv`|Dry-run SA audit: missing, drifted, expired, or expiring per-org service accounts.|
 |`checkpoint.json`|Resume state for `--continue`.|
 |`run_summary_<ts>.txt`|This run's execution summary, each failure grouped by kind with the orgs it hit, what needs a person but isn't a failure (app not installed, Actions allowlist incomplete, hand-edited IaC step, PRs to merge), and each failed org with its error lines.|
