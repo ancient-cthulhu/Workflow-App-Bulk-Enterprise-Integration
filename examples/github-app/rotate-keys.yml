@@ -1,0 +1,112 @@
+name: Veracode - rotate service account keys
+
+# Rotates the per-org Veracode service account keys that are missing, expired, or expire within
+# ROTATE_DAYS, on every onboarded org (has a veracode repo). Fresh keys and agent tokens are left
+# alone, and the IaC workflow is not touched. Orgs listed in exclude-orgs.txt are skipped.
+#
+# Repo secrets: VERACODE_ROLLOUT_APP_ID, VERACODE_ROLLOUT_APP_PRIVATE_KEY, VERACODE_API_ID, VERACODE_API_KEY
+#   (VERACODE_API_*: a Veracode Administrator, or an API service account with the Admin API role)
+# Repo variables: VERACODE_SA_USERNAME_TEMPLATE, VERACODE_SA_EMAIL_TEMPLATE
+#   (the username template must be the one used for the rollout, e.g. veracode-sa-{org})
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Rotate (off: only audit expiry into expiring_service_accounts.csv)"
+        type: boolean
+        default: false
+      rotate_days:
+        description: "Rotate keys expiring within N days"
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veracode-bulk
+  cancel-in-progress: false
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GITHUB_APP_ID: ${{ secrets.VERACODE_ROLLOUT_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY: ${{ secrets.VERACODE_ROLLOUT_APP_PRIVATE_KEY }}
+      VERACODE_API_ID: ${{ secrets.VERACODE_API_ID }}
+      VERACODE_API_KEY: ${{ secrets.VERACODE_API_KEY }}
+      VERACODE_SA_EMAIL_TEMPLATE: ${{ vars.VERACODE_SA_EMAIL_TEMPLATE }}
+      SA_USERNAME_TEMPLATE: ${{ vars.VERACODE_SA_USERNAME_TEMPLATE }}
+      ROTATE_DAYS: ${{ inputs.rotate_days || '30' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Audit keys (read-only)
+        id: find
+        run: |
+          if [ -z "$SA_USERNAME_TEMPLATE" ]; then
+            echo "::error::Set the VERACODE_SA_USERNAME_TEMPLATE variable to the rollout's username template (e.g. veracode-sa-{org})"
+            exit 1
+          fi
+          set +e
+          # No --enterprise / --orgs-file: every org the rollout App is installed on
+          python script.py --dry-run --set-teams-auto --provision-service-accounts \
+            --sa-username-template "$SA_USERNAME_TEMPLATE" --rotate-expiring-days "$ROTATE_DAYS" \
+            --workers 3 --out audit
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then exit "$rc"; fi
+          python - <<'EOF'
+          import json, os, pathlib
+          entries = json.loads(sorted(pathlib.Path("audit").glob("audit_report_*.json"))[-1].read_text(encoding="utf-8"))
+          excl = pathlib.Path("exclude-orgs.txt")
+          skip = {ln.split("#")[0].strip().lower() for ln in excl.read_text(encoding="utf-8").splitlines()} if excl.exists() else set()
+          onboarded = sorted(e["org"] for e in entries
+                             if e.get("org") and e["org"].lower() not in skip
+                             and (e.get("veracode_repo") or {}).get("present") is True)
+          pathlib.Path("targets.txt").write_text("".join(f"{o}\n" for o in onboarded), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"count={len(onboarded)}\n")
+          print(f"{len(onboarded)} onboarded org(s)")
+          EOF
+
+      - name: Rotate
+        if: steps.find.outputs.count != '0' && (github.event_name == 'schedule' || inputs.apply)
+        run: |
+          python script.py --apply --yes --orgs-file targets.txt \
+            --set-teams-auto --skip-iac-rbac \
+            --set-secrets --provision-service-accounts --sa-username-template "$SA_USERNAME_TEMPLATE" \
+            --rotate-expiring-days "$ROTATE_DAYS" --skip-agent-token \
+            --workers 3 --out rotate
+
+      - name: Run summary
+        if: always()
+        run: |
+          for f in rotate/run_summary_*.txt audit/run_summary_*.txt; do
+            [ -f "$f" ] || continue
+            { echo "### $f"; echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: veracode-rotate-${{ github.run_number }}
+          path: |
+            audit/
+            rotate/
+            targets.txt
+          if-no-files-found: ignore
+          retention-days: 30
