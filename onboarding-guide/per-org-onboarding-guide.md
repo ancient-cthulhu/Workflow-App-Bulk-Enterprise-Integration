@@ -17,7 +17,7 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 
 |Item|What you need|Environment variable|
 |---|---|---|
-|GitHub App *(recommended)*|Installed on each target org (**All repositories**). If owned by and installed on your enterprise (see [GitHub Enterprise App Setup](../README.md#github-enterprise-app-setup)), also unlocks `--install-self` and `--install-app`.|`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`|
+|GitHub App *(recommended)*|Installed on each target org (**All repositories**). If owned by and installed on your enterprise (see [GitHub Enterprise App Setup](../docs/github-app-setup.md)), also unlocks `--install-self` and `--install-app`.|`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`|
 |GitHub PAT *(fallback)*|Classic PAT with `admin:org`, `repo`, `workflow`, belonging to an **owner** of every org in `orgs.txt`. Authorize SSO per org if SAML is enforced. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (needed for SCA workspaces & agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
 |Per-org SA email *(recommended)*|Email template for `--provision-service-accounts` (e.g. `appsec+veracode-{org}@company.com`). Creates one team-scoped API service account per org (`sa-gh-{org}`).|`VERACODE_SA_EMAIL_TEMPLATE`|
