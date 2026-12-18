@@ -57,7 +57,7 @@ export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
 ## Step 1: Discover Orgs & Dry Run (Read-Only)
 
 ```bash
-python bulk_integrator.py --enterprise YOUR-ENTERPRISE --workers 5
+python bulk_integrator.py --dry-run --enterprise YOUR-ENTERPRISE --workers 5
 ```
 
 - **GitHub App mode:** discovers orgs via `/enterprises/{enterprise}/apps/installable_organizations`.
@@ -92,23 +92,17 @@ Before touching every org in your enterprise, test the entire pipeline on **one 
 
 ```bash
 echo "your-pilot-org" > pilot.txt
-
-python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
-  --orgs-file pilot.txt \
-  --install-self \
-  --import-repo \
-  --install-app \
-  --fix-actions-allowlist \
-  --set-teams-auto \
-  --create-teams \
-  --set-secrets \
-  --provision-service-accounts \
-  --rotate-expiring-days 30 \
-  --link-teams-to-workspaces
+FLAGS="--enterprise YOUR-ENTERPRISE --install-self --import-repo --install-app --fix-actions-allowlist \
+  --set-teams-auto --create-teams --link-teams-to-workspaces \
+  --set-secrets --provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30"
+python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
+python bulk_integrator.py --apply --plan pilot-dry/plan.json --orgs-file pilot.txt $FLAGS --out pilot-apply
 ```
 
-Type `yes` at the confirmation prompt. Then check the pilot org:
-1. Open `out/audit_report_<timestamp>.json` and confirm:
+Read `pilot-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`) before the apply; it makes exactly those changes. The guided run does the same: `python bulk_integrator.py`, **1) Onboard orgs**, then type the pilot org.
+
+Then check the pilot org:
+1. Open `pilot-apply/audit_report_<timestamp>.json` and confirm:
    - `veracode_repo.present: true`
    - `workflow_app.installed: true`
    - `actions_allowlist.status`: `all_allowed` or `selected_ok`
@@ -118,30 +112,21 @@ Type `yes` at the confirmation prompt. Then check the pilot org:
    - `veracode_team_workspace_link.action`: `linked` or `already_linked`
 2. Open a GitHub Issue in any repo in `your-pilot-org` titled **`Veracode All Scans`** and confirm Static, SCA, and IaC workflows run and report under the Veracode team.
 
-> **Using a shared SA instead?** Remove `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`KEY`.
+> **Service accounts:** `VERACODE_SA_EMAIL_TEMPLATE` (Step 0) is required; keep `--sa-username-template` the same on every later run ([Per-Org Service Accounts](../README.md#per-org-service-accounts---provision-service-accounts)).
 >
-> **Using a PAT?** Remove `--install-self` and `--install-app`, then install `veracode-workflow-app` from `out/manual_install_links.csv`.
+> **Using a shared SA instead?** Remove `--provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`KEY`.
+>
+> **Using a PAT?** Remove `--install-self` and `--install-app`, then install `veracode-workflow-app` from `pilot-apply/manual_install_links.csv`.
 
 -----
 
 ## Step 3: Full Enterprise Rollout
 
-Once the pilot scan succeeds, run the exact same command against your reviewed `rollout-orgs.txt` with `--workers 5`:
+Once the pilot scan succeeds, run the same two commands against your reviewed `rollout-orgs.txt` with `--workers 5`:
 
 ```bash
-python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
-  --orgs-file rollout-orgs.txt \
-  --install-self \
-  --import-repo \
-  --install-app \
-  --fix-actions-allowlist \
-  --set-teams-auto \
-  --create-teams \
-  --set-secrets \
-  --provision-service-accounts \
-  --rotate-expiring-days 30 \
-  --link-teams-to-workspaces \
-  --workers 5
+python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-dry
+python bulk_integrator.py --apply --plan rollout-dry/plan.json --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-apply
 ```
 
 ### What Each Flag Guarantees
@@ -150,30 +135,31 @@ python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
 |---|---|---|
 |`--install-self`|Self-installs your rollout GitHub App on orgs missing it|Orgs without the rollout App fail with `github_app_auth: not_installed`|
 |`--import-repo`|Creates private `veracode` repo, imports workflows, sets `main`, adds `veracode.yml`|No workflows exist; nothing scans|
-|`--install-app`|Installs `veracode-workflow-app` (`All repositories`) via Enterprise Apps API|App must be installed manually from `out/manual_install_links.csv`|
+|`--install-app`|Installs `veracode-workflow-app` (`All repositories`) via Enterprise Apps API|App must be installed manually from `manual_install_links.csv`|
 |`--fix-actions-allowlist`|Merges Veracode patterns into `selected` policies & enables `veracode` repo|Workflows fail to start on orgs with `selected` allowlists|
 |`--set-teams-*`|Writes `teams:` into Static workflows and enables IaC/Secrets CLI RBAC|Results are unassigned; IaC/Secrets results hidden from devs|
 |`--create-teams`|Creates the Veracode team before workflows/SAs reference it|**Scans and SA provisioning fail** because the team does not exist|
 |`--set-secrets`|Creates SCA workspace + agent token and writes org Actions secrets|Scans fail with missing credentials|
 |`--provision-service-accounts`|Creates/updates per-org `sa-gh-{org}` scoped to its team, generates + verifies HMAC creds|All orgs share one broad service account credential|
+|`--sa-email-template` / `VERACODE_SA_EMAIL_TEMPLATE`|Email Veracode sends each new service account's welcome mail to (one address, or with `{org}`)|`--provision-service-accounts` stops at startup|
+|`--sa-username-template sa-gh-{org}`|Names each org's service account; later runs and rotation find it by this name|With another name later, Bulk stops for orgs whose account has the old name|
 |`--rotate-expiring-days 30`|Rotates only missing, expired, or expiring (`<= 30d`) keys; skips fresh orgs|Every re-run needlessly rotates fresh credentials|
 |`--link-teams-to-workspaces`|Links each org's team to its SCA workspace|Team members cannot see SCA agent-based results|
 |`--workers 5`|Runs 5 orgs in parallel (~70 orgs/hour cap due to GitHub write limits)|Sequential (~1 org at a time)|
 
-If the run is interrupted or any org fails (exit code `3` or `130`), re-run the **exact same command** with `--continue`.
+If the run is interrupted or any org fails (exit code `3` or `130`), re-run the same apply command with `--continue`.
 
 -----
 
 ## Step 4: Verify & Clear Remaining Manual Items
 
-Run a read-only audit across `rollout-orgs.txt`:
+Re-run the Step 3 dry run with `--out verify-dry`; `verify-dry/planned_changes.csv` should list nothing:
 
 ```bash
-python bulk_integrator.py --orgs-file rollout-orgs.txt \
-  --set-teams-auto --provision-service-accounts --rotate-expiring-days 30 --workers 5
+python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out verify-dry
 ```
 
-Check the output CSVs in `out/`:
+Check the output CSVs in `verify-dry/`:
 - `missing_veracode_repo.csv` — should be empty.
 - `missing_workflow_app.csv` — should be empty (with PAT mode, send org owners their links from `manual_install_links.csv`).
 - `actions_allowlist_issues.csv` — any remaining rows are `local_only` or `actions_disabled` (never weakened automatically); update those in `Settings > Actions > General`.
@@ -193,9 +179,8 @@ Copy [examples/onboard-new-orgs.yml](../examples/github-app/onboard-new-orgs.yml
 
 |Situation|Command|
 |---|---|
-|Interrupted or partial failures|Same Step 3 command + `--continue`|
-|Audit expiring per-org service accounts|`--dry-run --orgs-file rollout-orgs.txt --set-teams-auto --provision-service-accounts --rotate-expiring-days 30`|
-|Rotate only expiring per-org SA keys|`--apply --orgs-file rollout-orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --rotate-expiring-days 30 --skip-agent-token`|
+|Interrupted or partial failures|The Step 3 apply command + `--continue`|
+|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../README.md#per-org-service-accounts---provision-service-accounts)|
 |Rotate a shared SA|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file rollout-orgs.txt --set-secrets --skip-agent-token`|
 |Repair existing repos (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file rollout-orgs.txt`, then `--apply --fix-repos ...` (mutually exclusive with `--import-repo`)|
 |Enable static build gating later|Edit `veracode.yml`, then `--apply --orgs-file rollout-orgs.txt --update-veracode-yml my-veracode.yml`|

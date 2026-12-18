@@ -1227,53 +1227,148 @@ def _guided_orgs(run_dir: Path) -> list[str]:
             return []
 
 
-def _guided_changes() -> list[str]:
-    app_build = bool(os.environ.get("GITHUB_APP_ID"))
-    menu: list[tuple[str, str]] = [
-        ("Add teams to the scan workflows and update the IaC step (existing teams are kept)", "teams"),
-        ("Push a veracode.yml (each org's runner and build settings are kept)", "--update-veracode-yml"),
-        ("Repair the veracode repo (default branch, missing veracode.yml)", "--fix-repos"),
-        ("Create and import the veracode repo where it is missing", "--import-repo"),
-        ("Create missing Veracode teams (needs 1 and Veracode API credentials)", "--create-teams"),
-        ("Link teams to SCA workspaces (needs 1 and Veracode API credentials)", "--link-teams-to-workspaces"),
-        ("Set the Veracode org secrets (Veracode API credentials)", "--set-secrets"),
-        ("Fix the Actions allowlist so Veracode actions can run", "--fix-actions-allowlist"),
-    ]
-    if app_build:
-        menu += [("Install the Veracode Workflow App through the enterprise", "--install-app"),
-                 ("Let this App merge its own PR past review rules (adds it to those rules' bypass list)",
-                  "--add-app-bypass")]
-    print(f"{_LF}What should change? Nothing is changed before you review the dry run.")
-    for i, (label, _flag) in enumerate(menu, 1):
-        print(f"  {i}) {label}")
-    print("  0) Nothing, just report the current state")
+_GUIDED_FLAGS = {
+    "repo": ["--import-repo"],
+    "allowlist": ["--fix-actions-allowlist"],
+    "fix_repos": ["--fix-repos"],
+    "create_teams": ["--create-teams"],
+    "link": ["--link-teams-to-workspaces"],
+    "bypass": ["--add-app-bypass"],
+}
+_NEEDS_TEAM = {"create_teams", "secrets", "link"}
+
+
+def _guided_task() -> str:
+    print(f"{_LF}What do you want to do? Nothing changes before you review the dry run.")
+    print("  1) Onboard orgs (recommended setup; you can change it next)")
+    print("  2) Rotate the Veracode keys in the org secrets")
+    print("  3) Pick the changes myself")
     while True:
-        picked = _ask("Numbers, separated by commas", "1").replace(",", " ").split()
-        if all(p.isdigit() and 0 <= int(p) <= len(menu) for p in picked):
-            break
-        print(f"  Use numbers from 0 to {len(menu)}.")
+        choice = _ask("Choose", "1")
+        if choice in ("1", "2", "3"):
+            return {"1": "onboard", "2": "rotate", "3": "custom"}[choice]
+
+
+def _guided_items(task: str, app: bool) -> list[list[Any]]:
+    if task == "rotate":
+        return [["rotate", "Rotate each org's service account key if it is missing, expired or expires soon", True],
+                ["agent", "Also replace the SCA agent token (VERACODE_AGENT_TOKEN)", False]]
+    on = task == "onboard"
+    items: list[list[Any]] = [["repo", "Create and import the veracode repo where it is missing", on]]
+    if app:
+        items.append(["install", "Install the Veracode Workflow App and this App through the enterprise", on])
+    items += [
+        ["allowlist", "Let Veracode actions run (fix the org's Actions allowlist)", on],
+        ["teams", "Add each org's team to the scan workflows and update the IaC step (teams already set are kept)", on],
+        ["create_teams", "Create the org's team on Veracode where it has none", on],
+        ["secrets", "Set the org secrets with a Veracode service account per org", on],
+        ["link", "Link each org's team to its SCA workspace", on],
+        ["yml", "Push the latest veracode.yml (each org's runner and build settings are kept)", False],
+    ]
+    if task == "custom":
+        items.append(["fix_repos", "Repair the veracode repo (default branch, missing veracode.yml)", False])
+        if app:
+            items.append(["bypass", "Let this App merge its own PR past review rules (adds it to their bypass list)",
+                          False])
+    return items
+
+
+def _edit_items(title: str, items: list[list[Any]]) -> set[str]:
+    keys = {item[0] for item in items}
+    while True:
+        print(f"{_LF}{title}")
+        for i, (_key, label, on) in enumerate(items, 1):
+            print(f"  {i}) [{'x' if on else ' '}] {label}")
+        picked = _ask("Numbers to switch on or off, or Enter to go on").replace(",", " ").split()
+        on = {key for key, _label, is_on in items if is_on}
+        if not picked:
+            if {"repo", "fix_repos"} <= on:
+                print("  Importing and repairing the repo don't run together: switch one off.")
+                continue
+            return on
+        if not all(p.isdigit() and 1 <= int(p) <= len(items) for p in picked):
+            print(f"  Use numbers from 1 to {len(items)}.")
+            continue
+        for p in {int(p) for p in picked}:
+            items[p - 1][2] = not items[p - 1][2]
+        on = {key for key, _label, is_on in items if is_on}
+        if "teams" in keys and "teams" not in on and on & _NEEDS_TEAM:
+            next(item for item in items if item[0] == "teams")[2] = True
+            print("  Team creation, service accounts and team links need each org's team, so adding it stays on.")
+
+
+def _ask_valid(prompt: str, default: str, problem: Any) -> str:
+    while True:
+        value = _ask(prompt, default)
+        error = problem(value)
+        if not error:
+            return value
+        print(f"  {error}")
+
+
+def _guided_settings(task: str, on: set[str]) -> list[str]:
+    rotate = task == "rotate"
+    if rotate and "rotate" not in on:
+        return []
+    print(f"{_LF}Settings (Enter keeps the value in brackets):")
     argv: list[str] = []
-    for p in sorted({int(p) for p in picked} - {0}):
-        flag = menu[p - 1][1]
-        if flag == "teams":
-            print("  Team for each org: 1) the org name  2) from a CSV file (org,teams)  3) the CSV, org name for the rest")
-            how = _ask("  Choose", "1")
-            argv += (["--set-teams-auto"] if how not in ("2", "3") else
-                     ["--set-teams-file" if how == "2" else "--set-teams-hybrid", _ask("  Teams CSV file", "teams.csv")])
-        elif flag == "--update-veracode-yml":
-            path = _ask("  veracode.yml to push (Enter = the latest upstream release)")
-            argv += [flag, path] if path else [flag]
-        elif flag == "--set-secrets":
-            argv.append(flag)
-            if _ask("  Create a Veracode service account per org for these secrets? (y/n)", "n").lower().startswith("y"):
-                argv.append("--provision-service-accounts")
-                if not env("VERACODE_SA_EMAIL_TEMPLATE"):
-                    argv += ["--sa-email-template", _ask("  Service account email (one address, or with {org})")]
-        elif flag == "--install-app":
-            argv += [flag, "--enterprise", _ask("  Enterprise slug")]
+    if "install" in on:
+        slug = _ask("  Enterprise slug (Enter = the enterprise this App is installed on)")
+        argv += (["--enterprise", slug] if slug else []) + ["--install-self", "--install-app"]
+    argv += [flag for key in ("repo", "allowlist", "fix_repos") if key in on for flag in _GUIDED_FLAGS[key]]
+    if rotate or "teams" in on:
+        print("  Team for each org (a team already in its workflows is kept and used instead):")
+        print("    1) the org name   2) a CSV file (org,teams); orgs not in it use their name")
+        if _ask("  Choose", "1") == "2":
+            argv += ["--set-teams-hybrid", _ask_valid("  Teams CSV file", "teams.csv",
+                                                      lambda v: None if Path(v).is_file() else f"No file at {v}.")]
         else:
-            argv.append(flag)
+            argv.append("--set-teams-auto")
+    if rotate:
+        argv.append("--skip-iac-rbac")
+    argv += [flag for key in ("create_teams", "link") if key in on for flag in _GUIDED_FLAGS[key]]
+    per_org = rotate
+    if "secrets" in on:
+        print("  Org secrets: 1) a service account per org, created and rotated by Bulk (recommended)")
+        print("               2) one shared service account from VERACODE_SA_API_ID / VERACODE_SA_API_KEY")
+        per_org = _ask("  Choose", "1") != "2"
+    if rotate or "secrets" in on:
+        argv.append("--set-secrets")
+    if per_org:
+        email_default = env("VERACODE_SA_EMAIL_TEMPLATE") or ""
+        email = _ask_valid("  Service account email (one address, or with {org})" +
+                           ("" if email_default else ", e.g. appsec+veracode-{org}@company.com"), email_default,
+                           lambda v: _validate_sa_template(v, "The email", require_email=True))
+        if rotate:
+            print("  Use the username your orgs were onboarded with: Bulk finds each org's account by it.")
+        user = _ask_valid("  Service account username", env("VERACODE_SA_USERNAME_TEMPLATE") or
+                          _DEFAULT_SA_USERNAME_TEMPLATE, lambda v: _validate_sa_template(v, "The username"))
+        days = _ask_valid("  Rotate existing keys that expire within how many days (all = every key)", "30",
+                          lambda v: None if v == "all" or v.isdigit() else "Type a number of days, or all.")
+        argv += ["--provision-service-accounts", "--sa-email-template", email, "--sa-username-template", user]
+        if days != "all":
+            argv += ["--rotate-expiring-days", days]
+        if rotate and "agent" not in on:
+            argv.append("--skip-agent-token")
+    if "yml" in on:
+        path = _ask("  veracode.yml to push (Enter = the latest upstream release)")
+        argv += ["--update-veracode-yml", path] if path else ["--update-veracode-yml"]
+    argv += _GUIDED_FLAGS["bypass"] if "bypass" in on else []
     return argv
+
+
+def _guided_changes(task: str) -> list[str]:
+    titles = {"onboard": "Onboarding does this (Enter runs it like this):",
+              "rotate": "Key rotation does this (Enter runs it like this):",
+              "custom": "Switch on what should change:"}
+    on = _edit_items(titles[task], _guided_items(task, bool(os.environ.get("GITHUB_APP_ID"))))
+    return _guided_settings(task, on)
+
+
+def _guided_credential_stops(argv: list[str]) -> list[str]:
+    flags = argparse.Namespace(**{name: f"--{name.replace('_', '-')}" in argv for name in (
+        "create_teams", "provision_service_accounts", "set_secrets", "skip_agent_token", "link_teams_to_workspaces")})
+    return apply_startup_stops(flags, any(a.startswith("--set-teams") for a in argv))
 
 
 def guided() -> None:
@@ -1289,10 +1384,18 @@ def guided() -> None:
               "then run it again.")
         sys.exit(1)
     run_dir = Path("bulk-runs") / datetime.now().strftime("%Y%m%d_%H%M%S")
-    argv = _guided_orgs(run_dir) + _guided_changes()
-    workers = _ask(f"{_LF}Orgs to work on at once (1-10)", "4")
+    task = _guided_task()
+    argv = _guided_orgs(run_dir) + _guided_changes(task)
+    workers = _ask("  Orgs to work on at once (1-10)", "4")
     if workers.isdigit() and 1 < int(workers) <= 10:
         argv += ["--workers", workers]
+    stops = _guided_credential_stops(argv)
+    if stops:
+        print(f"{_LF}Before this can run:")
+        for stop in stops:
+            print(f"  - {stop}")
+        print("Set them in this window, then run it again.")
+        sys.exit(1)
     dry, applied = run_dir / "dry-run", run_dir / "apply"
     code = _run_main(["--dry-run", *argv, "--out", str(dry)])
     if not (dry / "plan.json").exists():

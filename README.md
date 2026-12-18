@@ -68,8 +68,10 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
    export GITHUB_APP_PRIVATE_KEY="/path/to/app.private-key.pem"
    export VERACODE_API_ID="admin_api_id"        # human Administrator
    export VERACODE_API_KEY="admin_api_key"
-   export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
+   export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"   # welcome email for each new service account
    ```
+
+   Service accounts are named `sa-gh-{org}` unless you pass `--sa-username-template`; use the same name on every later run ([Per-Org Service Accounts](#per-org-service-accounts---provision-service-accounts)).
 
 2. **Discover orgs (read-only):** Writes `out/orgs.txt`, `out/teams_map.csv`, and audit CSVs without changing anything.
 
@@ -85,7 +87,7 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
      --set-teams-auto --create-teams --set-secrets --provision-service-accounts --rotate-expiring-days 30 \
      --link-teams-to-workspaces"
    python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
-   python bulk_integrator.py --apply --plan pilot-dry/plan.json $FLAGS --out pilot-apply
+   python bulk_integrator.py --apply --plan pilot-dry/plan.json --orgs-file pilot.txt $FLAGS --out pilot-apply
    ```
 
 4. **Roll out to all reviewed orgs:** Same two commands with `--orgs-file rollout-orgs.txt --workers 5`. If interrupted, re-run the apply with `--continue`.
@@ -95,6 +97,48 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
 > **Using a shared service account instead?** Omit `--provision-service-accounts` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` (with `No Team Restrictions`).
 >
 > **Using a classic PAT instead of a GitHub App?** Omit `--install-self` and `--install-app`, and install `veracode-workflow-app` manually from `out/manual_install_links.csv`.
+
+-----
+
+## Guided Run
+
+Run `python bulk_integrator.py` with no options in a terminal. Export the credentials first ([Credentials](#credentials)); the run checks them before it starts.
+
+```text
+What do you want to do? Nothing changes before you review the dry run.
+  1) Onboard orgs (recommended setup; you can change it next)
+  2) Rotate the Veracode keys in the org secrets
+  3) Pick the changes myself
+```
+
+Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can reach) and shows a checklist with the recommended items ticked. Press Enter to keep it, or type item numbers to switch them on or off:
+
+|Onboarding item|On by default|Flags|
+|---|---|---|
+|Create and import the `veracode` repo where it is missing|Yes|`--import-repo`|
+|Install the Veracode Workflow App and this App through the enterprise (GitHub App login only)|Yes|`--install-app --install-self`|
+|Let Veracode actions run (fix the org's Actions allowlist)|Yes|`--fix-actions-allowlist`|
+|Add each org's team to the scan workflows and update the IaC step (teams already set are kept)|Yes|`--set-teams-auto` or `--set-teams-hybrid FILE`|
+|Create the org's team on Veracode where it has none|Yes|`--create-teams`|
+|Set the org secrets with a Veracode service account per org|Yes|`--set-secrets --provision-service-accounts`|
+|Link each org's team to its SCA workspace|Yes|`--link-teams-to-workspaces`|
+|Push the latest `veracode.yml` (each org's runner and build settings are kept)|No|`--update-veracode-yml`|
+
+**Rotate** rotates each org's service account key if it is missing, expired or expires soon, and leaves the agent token and the IaC workflow alone (switch on "Also replace the SCA agent token" to rotate that too). **Pick the changes myself** shows the same checklist with nothing ticked, plus repairing the repo (`--fix-repos`) and, with a GitHub App, the bypass for Bulk's PR (`--add-app-bypass`).
+
+Next come only the settings the ticked items need, each with a default you keep by pressing Enter:
+
+|Setting|Default|
+|---|---|
+|Team for each org|The org name (or a CSV `org,teams`; orgs not in it use their name). A team already in the org's workflows is kept and used instead.|
+|Org secrets|A service account per org (or one shared account from `VERACODE_SA_API_ID`/`KEY`)|
+|Service account email|`VERACODE_SA_EMAIL_TEMPLATE`; asked for, and checked, when it isn't set|
+|Service account username|`VERACODE_SA_USERNAME_TEMPLATE`, else `sa-gh-{org}`|
+|Rotate existing keys that expire within|30 days (`all` rotates every key)|
+|Enterprise slug (App installs)|The enterprise the App is installed on|
+|Orgs to work on at once|4|
+
+It then runs the dry run, lists every change per org, and applies exactly that list with `--plan` after you type the number of orgs. Each command it runs is printed first, so you can repeat it without the questions.
 
 -----
 
@@ -117,7 +161,7 @@ A dry run with action flags also prints `[WARNING] --apply with these flags woul
 
 `plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet (listed as `would_create_if_missing`).
 
-The guided run (`python bulk_integrator.py` with no options, in a terminal) asks for the orgs and changes, runs the dry run, shows the plan, and applies it with `--plan` only after you type the number of orgs. It prints the equivalent commands for reruns. Scheduled runs (no terminal) are unaffected: no options still means a read-only dry run.
+The guided run is described in [Guided Run](#guided-run). Scheduled runs (no terminal) are unaffected: no options still means a read-only dry run.
 
 -----
 
@@ -348,24 +392,42 @@ Searches `/api/authn/v2/teams` for an exact name match and creates the team if m
 
 ### Per-Org Service Accounts (`--provision-service-accounts`)
 
-Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns it to the org's resolved team, generates fresh HMAC credentials (`POST /api/authn/v2/api_credentials/user_id/{user_id}`), smoke-tests them (`GET /api/authn/v2/users/self`), and encrypts them straight into `VERACODE_API_ID` / `VERACODE_API_KEY` org secrets (never written to disk or reports).
+Gives each org its own Veracode API service account, in that org's team, and writes its key to the org's `VERACODE_API_ID` / `VERACODE_API_KEY` secrets, so each org's scans reach only its own team's results. It needs `--set-secrets` and a teams mode.
 
-- **Naming & email:** Username defaults to `sa-gh-{org}` (`--sa-username-template`), keyed per org so two orgs sharing a Veracode team do not overwrite each other's HMAC key. Email uses `--sa-email-template`: one shared address (Veracode allows the same email on several users; usernames stay unique) or a template such as `appsec+veracode-{org}@company.com`; Veracode sends a welcome email per newly created account (a mail rule on `to:appsec+veracode-` keeps inboxes clean).
-- **Existing accounts:** Before creating an account, the org's team is searched for an account already named for the org under another name (for example `sa-gh-acme` when the template gives `veracode-sa-acme`). If one exists, nothing is created and the org fails with `exists_under_other_name` (dry-run audit: `other_name`), so a changed `--sa-username-template` never creates a second account per org. Set the template to the existing name, or remove the old account.
-- **Roles:** Defaults to `uploadapi,apisubmitanyscan,resultsapi` (`--sa-roles`), scoped strictly to the org's team (no `noteamrestrictionapi`). Startup validation checks these against `GET /api/authn/v2/roles` and warns on mismatches.
-- **Expiration-aware rotation & dry-run audit:** Pass `--rotate-expiring-days 30` to inspect `GET /api/authn/v2/api_credentials/user_id/{user_id}` (`expiration_ts`) and rotate only missing, expired, or expiring keys (fresh orgs with existing secrets are untouched). In `--dry-run`, `--provision-service-accounts` or `--rotate-expiring-days N` writes `out/expiring_service_accounts.csv`.
+**Set these before the first run**
+
+|What|How|Notes|
+|---|---|---|
+|Veracode admin credentials|`VERACODE_API_ID` / `VERACODE_API_KEY`|A human Administrator (SCA workspaces and agent tokens need one). Identity calls can use a separate `VERACODE_ADMIN_API_ID`/`KEY` pair. Never stored in GitHub.|
+|Email|`VERACODE_SA_EMAIL_TEMPLATE` or `--sa-email-template`|Required. Veracode sends each new account a welcome email here: one shared mailbox (`appsec@company.com`) or one address per org (`appsec+veracode-{org}@company.com`; a mail rule on `to:appsec+veracode-` keeps inboxes clean). Placeholders: `{org}`, `{team}`.|
+|Username|`--sa-username-template` (default `sa-gh-{org}`)|Pick it once and keep it: later runs and rotation find each org's account by this name. If the org's team already has an account named for the org under another name, Bulk creates nothing for that org and reports `exists_under_other_name`.|
+|Team|`--set-teams-auto` or `--set-teams-hybrid FILE`, plus `--create-teams`|The account joins the org's team: a team already in the org's scan workflows wins, else the org name (or the CSV value). `--create-teams` makes sure that team exists on Veracode.|
+|Roles|`--sa-roles` (default `uploadapi,apisubmitanyscan,resultsapi`)|No `noteamrestrictionapi`, so the account sees only its team. Startup validation checks the names against `GET /api/authn/v2/roles`.|
+
+**Onboard**
 
 ```bash
-# Read-only audit of per-org service accounts & keys expiring within 30 days
-python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt \
-  --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
-
-# Rotate only expiring keys without touching SCA agent tokens
-python bulk_integrator.py --apply --orgs-file rollout-orgs.txt \
-  --set-teams-auto --set-secrets --provision-service-accounts \
-  --sa-email-template "appsec+veracode-{org}@company.com" \
-  --rotate-expiring-days 30 --skip-agent-token
+export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
+FLAGS="--orgs-file orgs.txt --set-teams-auto --create-teams --set-secrets --provision-service-accounts \
+  --sa-username-template sa-gh-{org} --rotate-expiring-days 30"
+python bulk_integrator.py --dry-run $FLAGS --out sa-dry
+python bulk_integrator.py --apply --plan sa-dry/plan.json $FLAGS --out sa-apply
 ```
+
+The dry run only reads Veracode. `sa-dry/expiring_service_accounts.csv` lists each org whose account isn't `ok` (`expiring`, `expired`, `no_credentials`, `missing`, `other_name`, `drift`), and `planned_changes.csv` lists the orgs whose secrets would be set. For each of those orgs the apply finds or creates the account in the team, generates a new key, tests it (retrying for about a minute while Veracode activates it), and only then writes the two org secrets, readable by the `veracode` repo only (`--secret-visibility`). With `--rotate-expiring-days 30`, orgs whose key has more than 30 days left and whose secrets exist are skipped.
+
+**Rotate keys later**, with the same username; agent tokens and the IaC workflow are left alone:
+
+```bash
+FLAGS="--orgs-file orgs.txt --set-teams-auto --skip-iac-rbac --set-secrets --provision-service-accounts \
+  --sa-username-template sa-gh-{org} --rotate-expiring-days 30 --skip-agent-token"
+python bulk_integrator.py --dry-run $FLAGS --out rotate-dry
+python bulk_integrator.py --apply --plan rotate-dry/plan.json $FLAGS --out rotate-apply
+```
+
+The same run is **2) Rotate** in the [guided run](#guided-run), and weekly in `rotate-keys.yml` ([App](examples/github-app/rotate-keys.yml), [PAT](examples/pat/rotate-keys.yml)). Drop `--rotate-expiring-days 30` to rotate every org's key. Orgs whose scan workflows have no team yet get it added; the dry run lists those files.
+
+**One shared account instead:** leave out `--provision-service-accounts` and its options, and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` of one account with `uploadapi`, `apisubmitanyscan`, `resultsapi` and `No Team Restrictions`.
 
 ### Link Teams to Workspaces (`--link-teams-to-workspaces`)
 
