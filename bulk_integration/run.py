@@ -99,6 +99,7 @@ class RunContext:
     app: GitHubAppAuth | None = None
     do_install_app: bool = False
     do_install_self: bool = False
+    new_orgs_only: bool = False
     do_fix_actions_allowlist: bool = False
     do_add_app_bypass: bool = False
     dry_flags: frozenset[str] = frozenset()
@@ -547,6 +548,28 @@ def process_org(
                         ctx.stats.orgs_failed += 1
                     record_org_result(ctx, org, True, log=buf.add)
                     return
+
+    if ctx.new_orgs_only and has_org_token:
+        try:
+            onboarded: bool | None = (
+                repo_exists(ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token_for(org))
+                and not repo_is_empty(ctx.api_base, org, INTEGRATION_REPO_NAME, ctx.token_for(org)))
+            reason = f"already onboarded: the {INTEGRATION_REPO_NAME} repo exists"
+        except Exception as exc:
+            onboarded, reason = None, f"could not check the {INTEGRATION_REPO_NAME} repo: {str(exc)[:120]}"
+        if onboarded is not False:
+            entry["new_orgs_only"] = {"action": "skipped" if onboarded else "error", "reason": reason}
+            buf.add(f"  Skipped, nothing changed ({reason})")
+            with ctx.report_lock:
+                append_report_entry(ctx.report_path, entry)
+            with ctx.stats_lock:
+                ctx.stats.processed += 1
+                if onboarded:
+                    ctx.stats.new_orgs_skipped += 1
+                else:
+                    ctx.stats.orgs_failed += 1
+            record_org_result(ctx, org, not onboarded, log=buf.add)
+            return
 
     if ctx.do_set_teams or ctx.do_create_teams or ctx.do_provision_sa or ctx.do_audit_sa:
         if ctx.teams_mode == "auto":

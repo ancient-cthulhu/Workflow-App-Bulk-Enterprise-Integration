@@ -173,6 +173,7 @@ Copy [examples/onboard-new-orgs.yml](../../examples/pat/onboard-new-orgs.yml) an
 |Situation|Command|
 |---|---|
 |Interrupted or partial failures|The Step 3 apply command + `--continue`|
+|Onboard new orgs only (no `veracode` repo yet)|`python bulk_integrator.py` → **1) Onboard orgs** (default: every org not onboarded yet), or the Step 3 commands with `--new-orgs-only` instead of `--orgs-file`|
 |Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
 |Rotate a shared SA|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file rollout-orgs.txt --set-secrets --skip-agent-token`|
 |Repair existing repos (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file rollout-orgs.txt`, then `--apply --fix-repos ...` (mutually exclusive with `--import-repo`)|

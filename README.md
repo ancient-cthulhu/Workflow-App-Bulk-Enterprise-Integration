@@ -145,6 +145,13 @@ Recommended setup: an enterprise GitHub App and a Veracode service account per o
 
 6. **Verify:** dry-run again; `planned_changes.csv` should list only what is left (for example orgs that failed). Open an issue titled `Veracode All Scans` in a repo to confirm the scans run end to end.
 
+7. **New orgs later:** the same two commands with `--new-orgs-only` instead of `--orgs-file`. Only orgs without a `veracode` repo are onboarded; every other org is skipped and left as it is.
+
+   ```bash
+   python bulk_integrator.py --dry-run --new-orgs-only $FLAGS --workers 5 --out new-dry
+   python bulk_integrator.py --apply --plan new-dry/plan.json --new-orgs-only $FLAGS --workers 5 --out new-apply
+   ```
+
 > **Shared service account instead?** Leave out `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY`.
 >
 > **Classic PAT instead of an App?** Leave out `--install-self` and `--install-app`, and install `veracode-workflow-app` from `out/manual_install_links.csv`.
@@ -173,7 +180,7 @@ What do you want to do? Nothing changes before you review the dry run.
   3) Pick the changes myself
 ```
 
-Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can reach) and shows a checklist with the recommended items ticked. Press Enter to keep it, or type item numbers to switch them on or off:
+Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can reach; **Onboard** adds "every org not onboarded yet", its default, which is `--new-orgs-only`) and shows a checklist with the recommended items ticked. Press Enter to keep it, or type item numbers to switch them on or off:
 
 |Onboarding item|On by default|Flags|
 |---|---|---|
@@ -200,7 +207,7 @@ Next come only the settings the ticked items need, each with a default you keep 
 |Enterprise slug (App installs)|The enterprise the App is installed on|
 |Orgs to work on at once|4|
 
-It then runs the dry run, lists every change per org, and applies exactly that list with `--plan` after you type the number of orgs. Each command it runs is printed first, so you can repeat it without the questions.
+It then runs the dry run, lists every change per org, and applies exactly that list with `--plan` after you type the number of orgs. Each command it runs is printed first, so you can repeat it without the questions. While they run you see one progress line; their full output goes to `bulk-runs/<time>/dry-run.log` and `apply.log`, and the end shows what each org got. Colors are off when `NO_COLOR` is set.
 
 -----
 
@@ -222,6 +229,7 @@ All need `--apply`, except `--fix-repos` and the dry-run service account audit.
 |Flag|Description|
 |---|---|
 |`--import-repo`|Create and import the `veracode` repo ([Repo Import](#repo-import---import-repo)).|
+|`--new-orgs-only`|Process only orgs that aren't onboarded yet: no `veracode` repo, or an empty one. Orgs that have it are skipped with no changes (`new_orgs_only: skipped` in the report). With `--install-self`, orgs missing the rollout App get it first and are then checked the same way. Needs `--import-repo`.|
 |`--install-self`|Install this rollout GitHub App on any org missing it (`repository_selection: all`) through the Enterprise Apps API, then process that org in the same run.|
 |`--install-app`|Install `veracode-workflow-app` (`repository_selection: all`) on orgs missing it through the Enterprise Apps API. Needs an enterprise-installed GitHub App.|
 |`--app-client-id CLIENT_ID`|Override the `client_id` used by `--install-app` (default: from `GET /apps/veracode-workflow-app`).|
@@ -288,7 +296,7 @@ Each org's steps run in this order, so what a later step needs already exists:
 
 ### Repo Import (`--import-repo`)
 
-Creates the private `veracode` repo, imports the current files of `veracode/github-actions-integration` as one commit (no history: upstream's history holds every past CLI binary, ~1.8 GB vs ~130 MB), sets `main` as the default branch, and adds the onboarding `veracode.yml` (upstream's is backed up as `default-veracode.yml`). An import that finished after a timeout is detected on the next run (no `default-veracode.yml` yet), and the missing post-import steps complete then.
+Creates the private `veracode` repo, imports the current files of `veracode/github-actions-integration` as one commit (no history: upstream's history holds every past CLI binary, ~1.8 GB vs ~130 MB), sets `main` as the default branch, and adds the onboarding `veracode.yml` (upstream's is backed up as `default-veracode.yml`). With `--new-orgs-only`, only orgs without the repo are processed. An import that finished after a timeout is detected on the next run (no `default-veracode.yml` yet), and the missing post-import steps complete then.
 
 ### App Installs (`--install-self`, `--install-app`)
 
@@ -503,12 +511,13 @@ A dry run takes the same flags as the apply it previews and makes the same decis
 
 `--apply --plan DRY_DIR/plan.json` with the dry run's flags then:
 - processes only the orgs the plan lists, and for each org runs repo import, app install, org secrets, Actions allowlist fix, team creation, team link and bypass only where the plan lists them;
-- writes a file only if it still has the content the dry run read and the new content is byte for byte what it showed. Anything else is left alone, the org fails (exit `3`), and `plan_check.csv` says why (`the file changed after the dry run`, `the dry run did not list this change`);
+- in a `veracode` repo it created and imported itself (the plan lists the org's `repo` step), also makes the import's follow-up file changes (onboarding `veracode.yml`, teams, IaC step), which the dry run can't show because the repo doesn't exist yet; `plan_check.csv` lists them as `made (new repo)`;
+- writes any other file only if it still has the content the dry run read and the new content is byte for byte what it showed. Anything else is left alone, the org fails (exit `3`), and `plan_check.csv` says why (`the file changed after the dry run`, `the dry run did not list this change`);
 - refuses to start when the flags differ from the dry run's (exit `1`, naming the differing flags).
 
-A dry run with action flags also warns when a Veracode credential the apply needs isn't set ([Veracode Credentials](#veracode-credentials)), and stops (exit `1`) on App-only flags without GitHub App sign-in, as the apply would.
+A dry run with action flags also warns when a Veracode credential the apply needs isn't set ([Veracode Credentials](#veracode-credentials)), and stops (exit `1`) on App-only flags without GitHub App sign-in, and on `--set-secrets --provision-service-accounts` without a service account email, as the apply would.
 
-`plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet (listed as `would_create_if_missing`).
+`plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`, plus `made (new repo)` for the follow-up changes in a repo the run imported. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet (listed as `would_create_if_missing`).
 
 ### Checkpoints, Workers and Rate Limits
 

@@ -161,6 +161,6 @@ Every operation is safe to re-run. Keep the same `--orgs-file` and teams flag yo
 |Turn on static build gating later|Edit `veracode.yml`, then `--apply --orgs-file orgs.txt --update-veracode-yml my-veracode.yml`|
 |Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
 |Rotate shared SA credentials|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file orgs.txt --set-secrets --skip-agent-token`|
-|Onboard additional orgs|Put **only the new orgs** in a new file (or pass `--rotate-expiring-days 30` with `--provision-service-accounts` so existing orgs are untouched)|
+|Onboard additional orgs|List them in `orgs.txt` and run the Step 2 commands with `--new-orgs-only` added: listed orgs that already have the `veracode` repo are skipped and left as they are|
 
 If something fails, keep `out/audit_report_<timestamp>.json` and the exact command you ran.

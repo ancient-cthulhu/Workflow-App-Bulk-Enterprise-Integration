@@ -85,6 +85,7 @@ class RunStats:
     app_missing: int = 0
     self_app_installed: int = 0
     self_app_install_failed: int = 0
+    new_orgs_skipped: int = 0
     secrets_success: int = 0
     secrets_fail: int = 0
     secrets_checked: int = 0
