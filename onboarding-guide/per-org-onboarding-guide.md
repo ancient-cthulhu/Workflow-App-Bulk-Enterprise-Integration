@@ -1,15 +1,15 @@
 # Veracode Bulk GitHub Integration: Per-Org Onboarding Guide
 
-Use this guide when onboarding **one org or a known list of orgs**. You only touch the orgs in your `orgs.txt` file and do not need `read:enterprise`.
+Use this guide when onboarding **one org or a known list of orgs**. You only touch the orgs in your `orgs.txt` file and do not need enterprise-wide discovery.
 
 > **Onboarding a whole GitHub Enterprise?** Use the [Enterprise Onboarding Guide](enterprise-onboarding-guide.md) instead.
 
 ## Steps
 
-1. **Prepare**: Set up your PAT, Veracode credentials, `veracode.yml` gating, and `orgs.txt`
+1. **Prepare**: Set up credentials, review `veracode.yml` gating, and build `orgs.txt`
 2. **Dry run**: Read-only audit of your orgs and team naming choice
 3. **Onboarding run**: One apply with all required flags (no missing teams or broken scans)
-4. **Install app & verify**: Install `veracode-workflow-app`, confirm everything is green, and trigger one test scan
+4. **Verify**: Confirm everything is green and trigger one test scan
 
 -----
 
@@ -17,7 +17,8 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 
 |Item|What you need|Environment variable|
 |---|---|---|
-|Classic GitHub PAT|Belonging to an **owner** of every org in `orgs.txt`, with `admin:org`, `repo`, and `workflow` scopes (see [GitHub Token](../README.md#github-token)). Authorize SSO per org if SAML is enforced.|`GITHUB_TOKEN`|
+|GitHub App *(recommended)*|Installed on each target org (**All repositories**). If owned by and installed on your enterprise (see [GitHub Enterprise App Setup](../README.md#github-enterprise-app-setup)), also unlocks `--install-self` and `--install-app`.|`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`|
+|GitHub PAT *(fallback)*|Classic PAT with `admin:org`, `repo`, `workflow`, belonging to an **owner** of every org in `orgs.txt`. Authorize SSO per org if SAML is enforced. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (needed for SCA workspaces & agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
 |Per-org SA email *(recommended)*|Email template for `--provision-service-accounts` (e.g. `appsec+veracode-{org}@company.com`). Creates one team-scoped API service account per org (`sa-gh-{org}`).|`VERACODE_SA_EMAIL_TEMPLATE`|
 |Shared SA *(alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`) — or be a member of every team being assigned.|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
@@ -28,9 +29,14 @@ Use this guide when onboarding **one org or a known list of orgs**. You only tou
 `--import-repo` pushes the local [veracode.yml](../veracode.yml). By default, **SCA scan errors (`break_build_on_error: true`) and IaC policy findings (`break_build_policy_findings: true`) break builds** while Static gating is off. Edit [veracode.yml](../veracode.yml) *before* Step 2 if onboarding should not gate builds.
 
 ```bash
+git clone https://github.com/ancient-cthulhu/Workflow-App-Bulk-Enterprise-Integration.git
+cd Workflow-App-Bulk-Enterprise-Integration
 pip install -r requirements.txt
 
-export GITHUB_TOKEN="ghp_..."
+export GITHUB_APP_ID="123456"
+export GITHUB_APP_PRIVATE_KEY="/path/to/app.private-key.pem"
+# PAT fallback instead of App: export GITHUB_TOKEN="..."
+
 export VERACODE_API_ID="admin_api_id"
 export VERACODE_API_KEY="admin_api_key"
 export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
@@ -51,7 +57,7 @@ acme-payments
 acme-payments-mobile
 ```
 
-Don't know your org list? Run `python script.py` (read-only) to write all visible orgs to `out/orgs.txt`, copy it outside `out/`, and trim it to only the orgs you own:
+Don't know your org list? Run `python script.py --dry-run` (read-only) to write all visible orgs to `out/orgs.txt`, copy it outside `out/`, and trim it to only the orgs you own:
 
 ```bash
 python script.py
@@ -59,9 +65,9 @@ cp out/orgs.txt orgs.txt
 ```
 
 **Avoid these mistakes with `orgs.txt`:**
-- **Membership is not ownership:** remove any orgs where you are not an owner.
+- **Membership is not ownership** (PAT mode): remove any orgs where you are not an owner.
 - **Never edit `out/orgs.txt` in place:** every dry run overwrites `out/orgs.txt`.
-- **Always pass `--orgs-file orgs.txt` on `--apply`:** without it, apply targets every org your PAT can see.
+- **Always pass `--orgs-file orgs.txt` on `--apply`:** without it, apply targets every org your App/PAT can see.
 
 -----
 
@@ -74,7 +80,7 @@ python script.py --orgs-file orgs.txt
 Review `out/`:
 - `missing_veracode_repo.csv` — orgs needing the `veracode` repo (Step 2 creates them).
 - `actions_allowlist_issues.csv` — orgs blocking required Veracode actions (`--fix-actions-allowlist` fixes `selected` policies; `local_only` / `actions_disabled` must be changed in `Settings > Actions > General`).
-- `manual_install_links.csv` — manual install links for `veracode-workflow-app` (needed in Step 3).
+- `manual_install_links.csv` — manual install links for `veracode-workflow-app` (only needed if you are not using `--install-app`).
 - `teams_map.csv` — created only if missing; fill in the `teams` column if teams are not named after orgs.
 
 Pick **one** team naming flag:
@@ -91,12 +97,14 @@ Add `--team-prefix "gh-"` if your Veracode teams use a prefix (`gh-acme-payments
 
 ## Step 2: Onboarding Run
 
-### Recommended: Per-Org Service Accounts
+### With an Enterprise GitHub App (Fully Automated)
 
 ```bash
 python script.py --apply \
   --orgs-file orgs.txt \
+  --install-self \
   --import-repo \
+  --install-app \
   --fix-actions-allowlist \
   --set-teams-auto \
   --create-teams \
@@ -107,7 +115,7 @@ python script.py --apply \
   --workers 3
 ```
 
-### Alternative: Shared Service Account
+### With a Classic PAT (or Shared Service Account)
 
 ```bash
 python script.py --apply \
@@ -129,6 +137,7 @@ Swap `--set-teams-auto` for `--set-teams-file out/teams_map.csv` or `--set-teams
 |---|---|---|
 |`--apply` + `--orgs-file orgs.txt`|Applies changes strictly to your org list|Without `--apply`: dry run. Without `--orgs-file`: hits every visible org|
 |`--import-repo`|Creates private `veracode` repo, imports workflows, sets `main`, adds `veracode.yml`|No workflows exist; nothing scans|
+|`--install-self` / `--install-app`|Installs rollout App and `veracode-workflow-app` via Enterprise Apps API|Must install manually (`out/manual_install_links.csv`)|
 |`--fix-actions-allowlist`|Merges Veracode patterns into `selected` policies & enables `veracode` repo|Workflows blocked on orgs with `selected` Actions policies|
 |`--set-teams-*`|Adds `teams:` to Static workflows and enables CLI RBAC on IaC/Secrets|Scan results unassigned; IaC/Secrets hidden from devs|
 |`--create-teams`|Creates each team on Veracode before workflows/SAs reference it|**Scans and SA provisioning fail** because the team does not exist|
@@ -140,9 +149,9 @@ Swap `--set-teams-auto` for `--set-teams-file out/teams_map.csv` or `--set-teams
 
 -----
 
-## Step 3: Install App, Verify & Test a Scan
+## Step 3: Verify & Test a Scan
 
-Open each URL in `out/manual_install_links.csv` as an org owner and install **`veracode-workflow-app`** on **All repositories** (GitHub PATs cannot install third-party apps).
+If you used a **PAT** (without `--install-app`), open each link in `out/manual_install_links.csv` as an org owner and install `veracode-workflow-app` on **All repositories**.
 
 Then re-run the dry run:
 

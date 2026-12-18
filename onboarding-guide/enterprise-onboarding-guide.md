@@ -2,14 +2,14 @@
 
 Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integration across a **GitHub Enterprise** with minimal manual work and zero scan-breaking misconfigurations.
 
-> **Rolling out to just one org or a short known list?** Use the [Per-Org Onboarding Guide](per-org-onboarding-guide.md) instead — it needs fewer scopes and only touches the orgs you list.
+> **Rolling out to just one org or a short known list?** Use the [Per-Org Onboarding Guide](per-org-onboarding-guide.md) instead — it needs fewer permissions and only touches the orgs you list.
 
 ## Steps
 
-1. **Prepare**: Set up your classic PAT (with SAML SSO), Veracode credentials, and `veracode.yml` gating
+1. **Prepare**: Set up your Enterprise GitHub App, Veracode credentials, and `veracode.yml` gating
 2. **Discover & dry run**: Pull the enterprise org list and review it (read-only)
-3. **Pilot 1 org**: Run the full command on a single org, install `veracode-workflow-app`, and verify a real scan
-4. **Roll out**: Apply to your reviewed org list in parallel, then install `veracode-workflow-app` from `out/manual_install_links.csv`
+3. **Pilot 1 org**: Run the full automated command on a single org and verify a real scan
+4. **Roll out**: Apply to your reviewed org list in parallel
 5. **Verify & automate**: Confirm audit reports and enable the onboarding and key rotation workflows
 
 -----
@@ -20,7 +20,8 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 
 |Item|What you need|Environment variable|
 |---|---|---|
-|Classic GitHub PAT|Belonging to an **owner** of every target org, with `read:enterprise`, `admin:org`, `repo`, and `workflow` scopes (see [GitHub Token](../README.md#github-token)). Authorize SAML SSO per org if enforced.|`GITHUB_TOKEN`|
+|Enterprise GitHub App *(recommended)*|Owned by and installed on your enterprise (see [GitHub Enterprise App Setup](../README.md#github-enterprise-app-setup)). Unlocks `--enterprise` discovery, `--install-self`, `--install-app`, and `--fix-actions-allowlist` with no PAT SAML SSO gaps.|`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`|
+|GitHub PAT *(fallback)*|Classic PAT with `read:enterprise`, `admin:org`, `repo`, `workflow`, SSO-authorized per org. Cannot use `--install-self` or `--install-app`.|`GITHUB_TOKEN`|
 |Veracode admin credentials|API ID/key of a **human user** with the **Administrator** role (required for SCA workspaces and agent tokens; never stored in GitHub).|`VERACODE_API_ID`, `VERACODE_API_KEY`|
 |Per-org service account email *(recommended)*|One shared address, or a template with `{org}`/`{team}` (e.g. `appsec+veracode-{org}@company.com`). Veracode sends a welcome email per new account — add a mail filter on `to:appsec+veracode-`.|`VERACODE_SA_EMAIL_TEMPLATE`|
 |Shared SA *(optional alternative)*|Only if not using `--provision-service-accounts`. **Must** have `uploadapi`, `apisubmitanyscan`, `resultsapi`, **and** `No Team Restrictions` (`noteamrestrictionapi`).|`VERACODE_SA_API_ID`, `VERACODE_SA_API_KEY`|
@@ -33,9 +34,14 @@ Follow this step-by-step guide to roll out the Veracode GitHub Workflow Integrat
 ### Install & Export
 
 ```bash
+git clone https://github.com/ancient-cthulhu/Workflow-App-Bulk-Enterprise-Integration.git
+cd Workflow-App-Bulk-Enterprise-Integration
 pip install -r requirements.txt
 
-export GITHUB_TOKEN="ghp_..."
+export GITHUB_APP_ID="123456"
+export GITHUB_APP_PRIVATE_KEY="/path/to/app.private-key.pem"
+# PAT fallback instead of App: export GITHUB_TOKEN="..."
+
 export VERACODE_API_ID="admin_api_id"
 export VERACODE_API_KEY="admin_api_key"
 export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
@@ -54,13 +60,14 @@ export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
 python script.py --enterprise YOUR-ENTERPRISE --workers 5
 ```
 
-Discovery queries the enterprise via GraphQL (auto-halving page size on `502`/`504`) and checks `totalCount` for SAML SSO gaps.
+- **GitHub App mode:** discovers orgs via `/enterprises/{enterprise}/apps/installable_organizations`.
+- **PAT mode:** discovers via GraphQL (auto-halving page size on `502`/`504`) and checks `totalCount` for SAML SSO gaps.
 
 Copy `out/orgs.txt` outside `out/` and review it — **never edit `out/orgs.txt` in place**, because every dry run overwrites it:
 
 ```bash
 cp out/orgs.txt rollout-orgs.txt
-# Remove any orgs where your PAT is not an owner or you do not want to onboard yet
+# Remove any orgs you do not want to onboard yet
 ```
 
 ### Choose How Veracode Teams Are Named
@@ -81,14 +88,16 @@ Every org needs a Veracode team so scan results land with the right people (and 
 
 ## Step 2: Pilot on 1 Org First
 
-Before touching every org in your enterprise, test the entire pipeline on **one org** (this confirms your PAT scopes, SAML SSO authorization, Veracode roles, headless service-account credential generation, and `+` email routing):
+Before touching every org in your enterprise, test the entire pipeline on **one org** (this confirms your GitHub App permissions, Veracode roles, headless service-account credential generation, and `+` email routing):
 
 ```bash
 echo "your-pilot-org" > pilot.txt
 
 python script.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file pilot.txt \
+  --install-self \
   --import-repo \
+  --install-app \
   --fix-actions-allowlist \
   --set-teams-auto \
   --create-teams \
@@ -98,18 +107,20 @@ python script.py --apply --enterprise YOUR-ENTERPRISE \
   --link-teams-to-workspaces
 ```
 
-Type `yes` at the confirmation prompt. Then finish and verify the pilot org:
-1. Open the pilot org's URL in `out/manual_install_links.csv` as an org owner and install **`veracode-workflow-app`** on **All repositories** (GitHub PATs cannot install third-party apps).
-2. Open `out/audit_report_<timestamp>.json` and confirm:
+Type `yes` at the confirmation prompt. Then check the pilot org:
+1. Open `out/audit_report_<timestamp>.json` and confirm:
    - `veracode_repo.present: true`
+   - `workflow_app.installed: true`
    - `actions_allowlist.status`: `all_allowed` or `selected_ok`
    - `veracode_team_platform.action`: `created` or `already_exists`
    - `veracode_service_account.credentials_verified: true`
    - `secrets.status`: `set`
    - `veracode_team_workspace_link.action`: `linked` or `already_linked`
-3. Open a GitHub Issue in any repo in `your-pilot-org` titled **`Veracode All Scans`** and confirm Static, SCA, and IaC workflows run and report under the Veracode team.
+2. Open a GitHub Issue in any repo in `your-pilot-org` titled **`Veracode All Scans`** and confirm Static, SCA, and IaC workflows run and report under the Veracode team.
 
 > **Using a shared SA instead?** Remove `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`KEY`.
+>
+> **Using a PAT?** Remove `--install-self` and `--install-app`, then install `veracode-workflow-app` from `out/manual_install_links.csv`.
 
 -----
 
@@ -120,7 +131,9 @@ Once the pilot scan succeeds, run the exact same command against your reviewed `
 ```bash
 python script.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file rollout-orgs.txt \
+  --install-self \
   --import-repo \
+  --install-app \
   --fix-actions-allowlist \
   --set-teams-auto \
   --create-teams \
@@ -135,7 +148,9 @@ python script.py --apply --enterprise YOUR-ENTERPRISE \
 
 |Flag|What it does|What breaks if you omit it|
 |---|---|---|
+|`--install-self`|Self-installs your rollout GitHub App on orgs missing it|Orgs without the rollout App fail with `github_app_auth: not_installed`|
 |`--import-repo`|Creates private `veracode` repo, imports workflows, sets `main`, adds `veracode.yml`|No workflows exist; nothing scans|
+|`--install-app`|Installs `veracode-workflow-app` (`All repositories`) via Enterprise Apps API|App must be installed manually from `out/manual_install_links.csv`|
 |`--fix-actions-allowlist`|Merges Veracode patterns into `selected` policies & enables `veracode` repo|Workflows fail to start on orgs with `selected` allowlists|
 |`--set-teams-*`|Writes `teams:` into Static workflows and enables IaC/Secrets CLI RBAC|Results are unassigned; IaC/Secrets results hidden from devs|
 |`--create-teams`|Creates the Veracode team before workflows/SAs reference it|**Scans and SA provisioning fail** because the team does not exist|
@@ -146,8 +161,6 @@ python script.py --apply --enterprise YOUR-ENTERPRISE \
 |`--workers 5`|Runs 5 orgs in parallel (~70 orgs/hour cap due to GitHub write limits)|Sequential (~1 org at a time)|
 
 If the run is interrupted or any org fails (exit code `3` or `130`), re-run the **exact same command** with `--continue`.
-
-Then install `veracode-workflow-app` (**All repositories**) on every org listed in `out/manual_install_links.csv` (or distribute the org-specific URLs to org owners).
 
 -----
 
@@ -162,7 +175,7 @@ python script.py --orgs-file rollout-orgs.txt \
 
 Check the output CSVs in `out/`:
 - `missing_veracode_repo.csv` — should be empty.
-- `missing_workflow_app.csv` — should be empty once all links in `manual_install_links.csv` are completed (also flags suspended installations).
+- `missing_workflow_app.csv` — should be empty (with PAT mode, send org owners their links from `manual_install_links.csv`).
 - `actions_allowlist_issues.csv` — any remaining rows are `local_only` or `actions_disabled` (never weakened automatically); update those in `Settings > Actions > General`.
 - `expiring_service_accounts.csv` — should be empty.
 
@@ -172,8 +185,8 @@ Check the output CSVs in `out/`:
 
 ### Option A: Unattended Workflows (Recommended)
 
-Copy [examples/onboard-new-orgs.yml](../examples/onboard-new-orgs.yml) and [examples/rotate-keys.yml](../examples/rotate-keys.yml) into `.github/workflows/` of a central platform repo and set the secrets and variables listed at the top of each file (see [Automated Ongoing Maintenance](../README.md#automated-ongoing-maintenance)):
-- **Daily:** onboards orgs that aren't onboarded yet; already onboarded orgs are not touched. Install `veracode-workflow-app` on new orgs from `manual_install_links.csv` in the artifact.
+Copy [examples/onboard-new-orgs.yml](../examples/github-app/onboard-new-orgs.yml) and [examples/rotate-keys.yml](../examples/github-app/rotate-keys.yml) into `.github/workflows/` of a central platform repo and set the secrets and variables listed at the top of each file (see [Automated Ongoing Maintenance](../README.md#automated-ongoing-maintenance)):
+- **Daily:** onboards orgs that aren't onboarded yet; already onboarded orgs are not touched.
 - **Weekly:** rotates only per-org service account keys that are missing, expired or expire within 30 days.
 
 ### Option B: Manual Operations Quick Reference
