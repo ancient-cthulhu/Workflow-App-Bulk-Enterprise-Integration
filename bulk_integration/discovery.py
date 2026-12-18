@@ -374,7 +374,7 @@ def list_orgs(api_base: str, token: str, enterprise: str | None, orgs_file: str 
                 f"Enterprise slug '{enterprise}' may be wrong, or token lacks 'read:enterprise' scope.",
                 "Verify: gh auth status",
                 f"Check:  https://github.com/enterprises/{enterprise}",
-                "Retry without --enterprise to see accessible orgs: python script.py --dry-run",
+                "Retry without --enterprise to see accessible orgs: python bulk_integrator.py --dry-run",
             ]:
                 print(f"  {line}", file=sys.stderr)
             raise OrgDiscoveryError(f"Enterprise '{enterprise}' returned no organizations")

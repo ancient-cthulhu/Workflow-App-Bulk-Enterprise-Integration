@@ -6,7 +6,7 @@ Rolls out and maintains the [Veracode GitHub Workflow Integration](https://githu
 
 ## Start Here: Pick Your Guide
 
-New to this tool? Run `python script.py` in a terminal for a guided run (choose orgs and changes, review the dry run, type the org count to apply), or follow the guide for your scope:
+New to this tool? Run `python bulk_integrator.py` in a terminal for a guided run (choose orgs and changes, review the dry run, type the org count to apply), or follow the guide for your scope:
 
 |Scenario|Guide|Auth|Automation level|
 |---|---|---|---|
@@ -47,7 +47,7 @@ Read these before your first `--apply` — they are the mistakes that break scan
 |Enterprise GitHub App *(recommended)* or classic PAT|GitHub API access (see [GitHub Enterprise App Setup](#github-enterprise-app-setup) / [GitHub Token](#github-token-pat-fallback))|
 |Veracode Administrator account|Veracode API flags (see [Credentials](#credentials))|
 
-Run it from a clone: `script.py` is only the entry point, the code is in `bulk_integration/`.
+Run it from a clone: `bulk_integrator.py` is only the entry point, the code is in `bulk_integration/`.
 
 ```bash
 git clone https://github.com/ancient-cthulhu/Workflow-App-Bulk-Enterprise-Integration.git
@@ -74,7 +74,7 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
 2. **Discover orgs (read-only):** Writes `out/orgs.txt`, `out/teams_map.csv`, and audit CSVs without changing anything.
 
    ```bash
-   python script.py --dry-run --enterprise YOUR-ENTERPRISE --workers 5
+   python bulk_integrator.py --dry-run --enterprise YOUR-ENTERPRISE --workers 5
    cp out/orgs.txt rollout-orgs.txt
    ```
 
@@ -84,8 +84,8 @@ This is the recommended setup using an [Enterprise GitHub App](#github-enterpris
    FLAGS="--enterprise YOUR-ENTERPRISE --install-self --import-repo --install-app --fix-actions-allowlist \
      --set-teams-auto --create-teams --set-secrets --provision-service-accounts --rotate-expiring-days 30 \
      --link-teams-to-workspaces"
-   python script.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
-   python script.py --apply --plan pilot-dry/plan.json $FLAGS --out pilot-apply
+   python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
+   python bulk_integrator.py --apply --plan pilot-dry/plan.json $FLAGS --out pilot-apply
    ```
 
 4. **Roll out to all reviewed orgs:** Same two commands with `--orgs-file rollout-orgs.txt --workers 5`. If interrupted, re-run the apply with `--continue`.
@@ -117,7 +117,7 @@ A dry run with action flags also prints `[WARNING] --apply with these flags woul
 
 `plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet (listed as `would_create_if_missing`).
 
-The guided run (`python script.py` with no options, in a terminal) asks for the orgs and changes, runs the dry run, shows the plan, and applies it with `--plan` only after you type the number of orgs. It prints the equivalent commands for reruns. Scheduled runs (no terminal) are unaffected: no options still means a read-only dry run.
+The guided run (`python bulk_integrator.py` with no options, in a terminal) asks for the orgs and changes, runs the dry run, shows the plan, and applies it with `--plan` only after you type the number of orgs. It prints the equivalent commands for reruns. Scheduled runs (no terminal) are unaffected: no options still means a read-only dry run.
 
 -----
 
@@ -219,7 +219,7 @@ export GITHUB_APP_ID=123456
 export GITHUB_APP_PRIVATE_KEY=/path/to/app.private-key.pem   # or PEM text, or single-line PEM with \n
 
 # Verify JWT auth, enterprise installation token, and org discovery (read-only)
-python script.py --enterprise YOUR-ENTERPRISE
+python bulk_integrator.py --enterprise YOUR-ENTERPRISE
 ```
 
 **Runtime behavior:**
@@ -357,11 +357,11 @@ Creates or updates one Veracode non-human API user (`apiUser`) per org, assigns 
 
 ```bash
 # Read-only audit of per-org service accounts & keys expiring within 30 days
-python script.py --dry-run --orgs-file rollout-orgs.txt \
+python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
 
 # Rotate only expiring keys without touching SCA agent tokens
-python script.py --apply --orgs-file rollout-orgs.txt \
+python bulk_integrator.py --apply --orgs-file rollout-orgs.txt \
   --set-teams-auto --set-secrets --provision-service-accounts \
   --sa-email-template "appsec+veracode-{org}@company.com" \
   --rotate-expiring-days 30 --skip-agent-token
@@ -395,7 +395,7 @@ Step outputs for later steps: `cli_exit_code` (last scan's raw code), `policy_pa
 
 ## Automated Ongoing Maintenance
 
-Copy one pair of workflows into `.github/workflows/` of a central platform repo that holds a clone of this repo (`script.py`, `bulk_integration/`, `requirements.txt`) and your `veracode.yml`:
+Copy one pair of workflows into `.github/workflows/` of a central platform repo that holds a clone of this repo (`bulk_integrator.py`, `bulk_integration/`, `requirements.txt`) and your `veracode.yml`:
 
 |Workflow|Schedule|What it does|
 |---|---|---|
@@ -427,9 +427,9 @@ For the IaC/Secrets scan, `break_build_policy_findings` makes the step exit `3` 
 Update `veracode.yml` across all orgs later (original kept in `default-veracode.yml`):
 
 ```bash
-python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml                    # latest release tag
-python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml --upstream-ref v1.2.3
-python script.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml /path/to/veracode.yml
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml                    # latest release tag
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml --upstream-ref v1.2.3
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE --update-veracode-yml /path/to/veracode.yml
 ```
 
 -----
@@ -556,7 +556,7 @@ Add `--api-base https://HOST/api/v3 --web-base https://HOST` (or set `GITHUB_API
 |Team cannot see IaC results|Confirm the team is assigned to the profile and users belong to the team; check **Container & IaC Analysis**.|
 |`--plan was made with other options`|Run the apply with exactly the dry run's flags (the error lists the differing ones), or dry-run again with the new flags.|
 |`not made: the file changed after the dry run` in `plan_check.csv`|Someone changed the file after the review: dry-run again, review the new diff, apply that plan.|
-|`ModuleNotFoundError: No module named 'bulk_integration'`|Run `script.py` from a clone of the repo; copied on its own it can't find its package.|
+|`ModuleNotFoundError: No module named 'bulk_integration'`|Run `bulk_integrator.py` from a clone of the repo; copied on its own it can't find its package.|
 
 -----
 
@@ -574,7 +574,7 @@ For issues, include `out/audit_report_<timestamp>.json`, the platform (`GitHub.c
 
 ## Code Layout
 
-`script.py` only starts `bulk_integration.cli`. Each module imports only from modules above it in this table.
+`bulk_integrator.py` only starts `bulk_integration.cli`. Each module imports only from modules above it in this table.
 
 |Module|Responsibility|
 |---|---|
@@ -596,9 +596,11 @@ For issues, include `out/audit_report_<timestamp>.json`, the platform (`GitHub.c
 
 ## Migrating from the Old Branches
 
-`main` (PAT), `feat/multi-org-github-app-auth` (GitHub App) and `feat/separate-admin-api-creds` are one tool now. Commands and flags are unchanged:
+`main` (PAT), `feat/multi-org-github-app-auth` (GitHub App) and `feat/separate-admin-api-creds` are one tool now. Flags are unchanged:
+- `script.py` is now `bulk_integrator.py`: replace `python script.py` with `python bulk_integrator.py` in your commands and scheduled workflows.
 - GitHub App when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are set, otherwise the PAT in `--token-env`. App-only flags (`--install-app`, `--install-self`, `--add-app-bypass`) stop with an error on a PAT.
 - `VERACODE_ADMIN_API_ID/KEY` is optional: without it, Identity API calls use `VERACODE_API_ID/KEY`, as on `main` and the App branch.
 - The scheduled examples moved to `examples/github-app/` and `examples/pat/`; the PAT onboarding guides are in `onboarding-guide/pat/`.
-- `python script.py` with no options in a terminal starts the guided run; pass `--dry-run` for the old read-only report.
-- Copying `script.py` alone no longer works: use the whole repo.
+- `python bulk_integrator.py` with no options in a terminal starts the guided run; pass `--dry-run` for the old read-only report.
+- Copying `bulk_integrator.py` alone doesn't work: use the whole repo.
+- IaC steps Bulk already wrote keep their `managed by ... script.py` comment line; Bulk still recognizes them and doesn't rewrite them for the new name.

@@ -63,7 +63,7 @@ jobs:
           fi
           set +e
           # No --enterprise / --orgs-file: every org the rollout App is installed on
-          python script.py --dry-run --set-teams-auto --provision-service-accounts \
+          python bulk_integrator.py --dry-run --set-teams-auto --provision-service-accounts \
             --sa-username-template "$SA_USERNAME_TEMPLATE" --rotate-expiring-days "$ROTATE_DAYS" \
             --workers 3 --out audit
           rc=$?
@@ -86,7 +86,7 @@ jobs:
       - name: Rotate
         if: steps.find.outputs.count != '0' && (github.event_name == 'schedule' || inputs.apply)
         run: |
-          python script.py --apply --yes --orgs-file targets.txt \
+          python bulk_integrator.py --apply --yes --orgs-file targets.txt \
             --set-teams-auto --skip-iac-rbac \
             --set-secrets --provision-service-accounts --sa-username-template "$SA_USERNAME_TEMPLATE" \
             --rotate-expiring-days "$ROTATE_DAYS" --skip-agent-token \

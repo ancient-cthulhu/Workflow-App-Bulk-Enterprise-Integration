@@ -57,7 +57,7 @@ export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
 ## Step 1: Discover Orgs & Dry Run (Read-Only)
 
 ```bash
-python script.py --enterprise YOUR-ENTERPRISE --workers 5
+python bulk_integrator.py --enterprise YOUR-ENTERPRISE --workers 5
 ```
 
 - **GitHub App mode:** discovers orgs via `/enterprises/{enterprise}/apps/installable_organizations`.
@@ -93,7 +93,7 @@ Before touching every org in your enterprise, test the entire pipeline on **one 
 ```bash
 echo "your-pilot-org" > pilot.txt
 
-python script.py --apply --enterprise YOUR-ENTERPRISE \
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file pilot.txt \
   --install-self \
   --import-repo \
@@ -129,7 +129,7 @@ Type `yes` at the confirmation prompt. Then check the pilot org:
 Once the pilot scan succeeds, run the exact same command against your reviewed `rollout-orgs.txt` with `--workers 5`:
 
 ```bash
-python script.py --apply --enterprise YOUR-ENTERPRISE \
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file rollout-orgs.txt \
   --install-self \
   --import-repo \
@@ -169,7 +169,7 @@ If the run is interrupted or any org fails (exit code `3` or `130`), re-run the 
 Run a read-only audit across `rollout-orgs.txt`:
 
 ```bash
-python script.py --orgs-file rollout-orgs.txt \
+python bulk_integrator.py --orgs-file rollout-orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30 --workers 5
 ```
 

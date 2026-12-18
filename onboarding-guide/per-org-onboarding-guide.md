@@ -57,10 +57,10 @@ acme-payments
 acme-payments-mobile
 ```
 
-Don't know your org list? Run `python script.py --dry-run` (read-only) to write all visible orgs to `out/orgs.txt`, copy it outside `out/`, and trim it to only the orgs you own:
+Don't know your org list? Run `python bulk_integrator.py --dry-run` (read-only) to write all visible orgs to `out/orgs.txt`, copy it outside `out/`, and trim it to only the orgs you own:
 
 ```bash
-python script.py
+python bulk_integrator.py
 cp out/orgs.txt orgs.txt
 ```
 
@@ -74,7 +74,7 @@ cp out/orgs.txt orgs.txt
 ## Step 1: Dry Run & Team Naming
 
 ```bash
-python script.py --orgs-file orgs.txt
+python bulk_integrator.py --orgs-file orgs.txt
 ```
 
 Review `out/`:
@@ -100,7 +100,7 @@ Add `--team-prefix "gh-"` if your Veracode teams use a prefix (`gh-acme-payments
 ### With an Enterprise GitHub App (Fully Automated)
 
 ```bash
-python script.py --apply \
+python bulk_integrator.py --apply \
   --orgs-file orgs.txt \
   --install-self \
   --import-repo \
@@ -118,7 +118,7 @@ python script.py --apply \
 ### With a Classic PAT (or Shared Service Account)
 
 ```bash
-python script.py --apply \
+python bulk_integrator.py --apply \
   --orgs-file orgs.txt \
   --import-repo \
   --fix-actions-allowlist \
@@ -156,7 +156,7 @@ If you used a **PAT** (without `--install-app`), open each link in `out/manual_i
 Then re-run the dry run:
 
 ```bash
-python script.py --orgs-file orgs.txt \
+python bulk_integrator.py --orgs-file orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
 ```
 
