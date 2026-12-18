@@ -56,7 +56,7 @@ acme-payments-mobile
 Don't know your org list? Run `python bulk_integrator.py --dry-run` (read-only) to write all visible orgs to `out/orgs.txt`, copy it outside `out/`, and trim it to only the orgs you own:
 
 ```bash
-python bulk_integrator.py
+python bulk_integrator.py --dry-run
 cp out/orgs.txt orgs.txt
 ```
 
@@ -70,7 +70,7 @@ cp out/orgs.txt orgs.txt
 ## Step 1: Dry Run & Team Naming
 
 ```bash
-python bulk_integrator.py --orgs-file orgs.txt
+python bulk_integrator.py --dry-run --orgs-file orgs.txt
 ```
 
 Review `out/`:
@@ -93,49 +93,37 @@ Add `--team-prefix "gh-"` if your Veracode teams use a prefix (`gh-acme-payments
 
 ## Step 2: Onboarding Run
 
-### Recommended: Per-Org Service Accounts
+**Easiest:** run `python bulk_integrator.py`, choose **1) Onboard orgs**, pick `orgs.txt`, and press Enter through the defaults ([Guided Run](../../README.md#guided-run)). It shows every change from the dry run and makes exactly those after you type the number of orgs.
+
+**The same as commands:** dry-run, read `onboard-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`), then apply exactly that plan:
 
 ```bash
-python bulk_integrator.py --apply \
-  --orgs-file orgs.txt \
-  --import-repo \
-  --fix-actions-allowlist \
-  --set-teams-auto \
-  --create-teams \
-  --set-secrets \
-  --provision-service-accounts \
-  --rotate-expiring-days 30 \
-  --link-teams-to-workspaces \
-  --workers 3
+FLAGS="--orgs-file orgs.txt --import-repo --fix-actions-allowlist \
+  --set-teams-auto --create-teams --link-teams-to-workspaces \
+  --set-secrets --provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30 \
+  --workers 3"
+python bulk_integrator.py --dry-run $FLAGS --out onboard-dry
+python bulk_integrator.py --apply --plan onboard-dry/plan.json $FLAGS --out onboard-apply
 ```
 
-### Alternative: Shared Service Account
-
-```bash
-python bulk_integrator.py --apply \
-  --orgs-file orgs.txt \
-  --import-repo \
-  --fix-actions-allowlist \
-  --set-teams-auto \
-  --create-teams \
-  --set-secrets \
-  --link-teams-to-workspaces \
-  --workers 3
-```
-
-Swap `--set-teams-auto` for `--set-teams-file out/teams_map.csv` or `--set-teams-hybrid out/teams_map.csv` if needed. The script prints a summary and waits for you to type `yes`.
+- **Service accounts:** `VERACODE_SA_EMAIL_TEMPLATE` from Step 0 is required, and keep `--sa-username-template` the same on every later run ([Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)).
+- A PAT can't install apps: you install `veracode-workflow-app` by hand in Step 3.
+- **One shared service account instead:** leave out `--provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30` and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY`.
+- Swap `--set-teams-auto` for `--set-teams-file out/teams_map.csv` or `--set-teams-hybrid out/teams_map.csv` if needed.
 
 ### Why Every Flag Matters
 
 |Flag|What it does|What goes wrong without it|
 |---|---|---|
-|`--apply` + `--orgs-file orgs.txt`|Applies changes strictly to your org list|Without `--apply`: dry run. Without `--orgs-file`: hits every visible org|
+|`--dry-run`, then `--apply --plan`, with `--orgs-file orgs.txt`|The dry run lists every change; the apply makes exactly those, only on your org list|Without `--plan` the apply decides again when it runs; without `--orgs-file` it hits every visible org|
 |`--import-repo`|Creates private `veracode` repo, imports workflows, sets `main`, adds `veracode.yml`|No workflows exist; nothing scans|
 |`--fix-actions-allowlist`|Merges Veracode patterns into `selected` policies & enables `veracode` repo|Workflows blocked on orgs with `selected` Actions policies|
 |`--set-teams-*`|Adds `teams:` to Static workflows and enables CLI RBAC on IaC/Secrets|Scan results unassigned; IaC/Secrets hidden from devs|
 |`--create-teams`|Creates each team on Veracode before workflows/SAs reference it|**Scans and SA provisioning fail** because the team does not exist|
 |`--set-secrets`|Creates SCA workspace + agent token and writes org Actions secrets|Scans fail with missing credentials|
 |`--provision-service-accounts`|Creates/updates per-org `sa-gh-{org}` scoped to its team, generates + verifies HMAC creds|All orgs share the single `VERACODE_SA_API_*` account|
+|`--sa-email-template` / `VERACODE_SA_EMAIL_TEMPLATE`|Email Veracode sends each new service account's welcome mail to (one address, or with `{org}`)|`--provision-service-accounts` stops at startup|
+|`--sa-username-template sa-gh-{org}`|Names each org's service account; later runs and rotation find it by this name|With another name later, Bulk stops for orgs whose account has the old name|
 |`--rotate-expiring-days 30`|Rotates only missing, expired, or expiring (`<= 30d`) keys; skips fresh orgs|Re-runs rotate fresh credentials unnecessarily|
 |`--skip-agent-token`|Writes only `VERACODE_API_ID` / `VERACODE_API_KEY`|Re-running `--set-secrets` also rotates `VERACODE_AGENT_TOKEN`|
 |`--link-teams-to-workspaces`|Links each org's team to its SCA workspace|Team cannot see agent-based SCA results|
@@ -144,25 +132,18 @@ Swap `--set-teams-auto` for `--set-teams-file out/teams_map.csv` or `--set-teams
 
 ## Step 3: Install App, Verify & Test a Scan
 
-Open each URL in `out/manual_install_links.csv` as an org owner and install **`veracode-workflow-app`** on **All repositories** (GitHub PATs cannot install third-party apps).
+Open each URL in `onboard-apply/manual_install_links.csv` as an org owner and install **`veracode-workflow-app`** on **All repositories** (GitHub PATs cannot install third-party apps).
 
-Then re-run the dry run:
+Then re-run the Step 2 dry run with `--out verify-dry` instead of `--out onboard-dry`: `verify-dry/planned_changes.csv` should list nothing, and `verify-dry/expiring_service_accounts.csv` should be empty.
 
-```bash
-python bulk_integrator.py --orgs-file orgs.txt \
-  --set-teams-auto --provision-service-accounts --rotate-expiring-days 30
-```
-
-*(Omit `--provision-service-accounts --rotate-expiring-days 30` if using a shared SA.)*
-
-An org is ready when `out/audit_report_<timestamp>.json` shows:
+An org is ready when `verify-dry/audit_report_<timestamp>.json` shows:
 - [ ] `veracode_repo.present`: `true`
 - [ ] `workflow_app.installed`: `true`
 - [ ] `actions_allowlist.status`: `all_allowed` or `selected_ok`
 - [ ] `secrets.status`: `all_exist`
-- [ ] `veracode_team_platform.action`: `created` or `already_exists` *(Step 2 report)*
-- [ ] `veracode_team_workspace_link.action`: `linked` or `already_linked` *(Step 2 report)*
-- [ ] `veracode_service_account.credentials_verified`: `true` *(Step 2 report, if using per-org SAs)*
+- [ ] `veracode_team_platform.action`: `created` or `already_exists` *(`onboard-apply` report)*
+- [ ] `veracode_team_workspace_link.action`: `linked` or `already_linked` *(`onboard-apply` report)*
+- [ ] `veracode_service_account.credentials_verified`: `true` *(`onboard-apply` report, if using per-org SAs)*
 
 **End-to-end proof:** Open an issue in any repository in the org with the title **`Veracode All Scans`** and confirm Static, SCA, and IaC scans complete and show under the Veracode team.
 
@@ -174,11 +155,11 @@ Every operation is safe to re-run. Keep the same `--orgs-file` and teams flag yo
 
 |Situation|What to run|
 |---|---|
-|Run was interrupted or had failures|Same Step 2 command + `--continue`|
-|Start from a specific org|Same Step 2 command + `--skip-to ORG`|
+|Run was interrupted or had failures|The Step 2 apply command + `--continue`|
+|Start from a specific org|The Step 2 apply command + `--skip-to ORG`|
 |Repos look wrong (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file orgs.txt`, then `--apply --fix-repos` with your teams flag|
 |Turn on static build gating later|Edit `veracode.yml`, then `--apply --orgs-file orgs.txt --update-veracode-yml my-veracode.yml`|
-|Rotate expiring per-org SA keys|`--apply --orgs-file orgs.txt --set-teams-auto --set-secrets --provision-service-accounts --sa-email-template "appsec+veracode-{org}@company.com" --rotate-expiring-days 30 --skip-agent-token`|
+|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
 |Rotate shared SA credentials|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file orgs.txt --set-secrets --skip-agent-token`|
 |Onboard additional orgs|Put **only the new orgs** in a new file (or pass `--rotate-expiring-days 30` with `--provision-service-accounts` so existing orgs are untouched)|
 
