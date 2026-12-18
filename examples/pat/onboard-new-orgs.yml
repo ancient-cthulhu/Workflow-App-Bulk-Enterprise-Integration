@@ -54,7 +54,7 @@ jobs:
           scope=()
           if [ -n "$ENTERPRISE" ]; then scope=(--enterprise "$ENTERPRISE"); fi
           set +e
-          python script.py --dry-run "${scope[@]}" --workers 3 --out discover
+          python bulk_integrator.py --dry-run "${scope[@]}" --workers 3 --out discover
           rc=$?
           set -e
           # 3 = some orgs failed a check: expected here, the run summary lists them
@@ -97,7 +97,7 @@ jobs:
             echo "::error::Set the VERACODE_SA_USERNAME_TEMPLATE variable to the rollout's username template (e.g. veracode-sa-{org})"
             exit 1
           fi
-          python script.py --apply --yes --orgs-file targets.txt \
+          python bulk_integrator.py --apply --yes --orgs-file targets.txt \
             --import-repo --fix-actions-allowlist \
             --set-teams-auto --create-teams \
             --set-secrets --provision-service-accounts --sa-username-template "$SA_USERNAME_TEMPLATE" \

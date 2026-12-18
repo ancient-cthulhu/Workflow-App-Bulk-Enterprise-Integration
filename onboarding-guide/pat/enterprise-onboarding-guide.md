@@ -53,7 +53,7 @@ export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
 ## Step 1: Discover Orgs & Dry Run (Read-Only)
 
 ```bash
-python script.py --enterprise YOUR-ENTERPRISE --workers 5
+python bulk_integrator.py --enterprise YOUR-ENTERPRISE --workers 5
 ```
 
 Discovery queries the enterprise via GraphQL (auto-halving page size on `502`/`504`) and checks `totalCount` for SAML SSO gaps.
@@ -88,7 +88,7 @@ Before touching every org in your enterprise, test the entire pipeline on **one 
 ```bash
 echo "your-pilot-org" > pilot.txt
 
-python script.py --apply --enterprise YOUR-ENTERPRISE \
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file pilot.txt \
   --import-repo \
   --fix-actions-allowlist \
@@ -120,7 +120,7 @@ Type `yes` at the confirmation prompt. Then finish and verify the pilot org:
 Once the pilot scan succeeds, run the exact same command against your reviewed `rollout-orgs.txt` with `--workers 5`:
 
 ```bash
-python script.py --apply --enterprise YOUR-ENTERPRISE \
+python bulk_integrator.py --apply --enterprise YOUR-ENTERPRISE \
   --orgs-file rollout-orgs.txt \
   --import-repo \
   --fix-actions-allowlist \
@@ -158,7 +158,7 @@ Then install `veracode-workflow-app` (**All repositories**) on every org listed 
 Run a read-only audit across `rollout-orgs.txt`:
 
 ```bash
-python script.py --orgs-file rollout-orgs.txt \
+python bulk_integrator.py --orgs-file rollout-orgs.txt \
   --set-teams-auto --provision-service-accounts --rotate-expiring-days 30 --workers 5
 ```
 

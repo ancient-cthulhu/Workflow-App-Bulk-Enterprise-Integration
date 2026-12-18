@@ -1277,7 +1277,7 @@ def _guided_changes() -> list[str]:
 
 
 def guided() -> None:
-    """`python script.py` in a terminal with no options: choose orgs and changes, review the dry run, then make
+    """`python bulk_integrator.py` in a terminal with no options: choose orgs and changes, review the dry run, then make
     exactly the changes it listed (--apply --plan)."""
     print("Veracode Bulk Integration: guided run")
     if os.environ.get("GITHUB_APP_ID"):

@@ -50,7 +50,7 @@ jobs:
         id: find
         run: |
           set +e
-          python script.py --dry-run --enterprise "$ENTERPRISE" --workers 3 --out discover
+          python bulk_integrator.py --dry-run --enterprise "$ENTERPRISE" --workers 3 --out discover
           rc=$?
           set -e
           # 3 = some orgs failed a check (an org without the rollout App counts as one): expected here
@@ -97,7 +97,7 @@ jobs:
             echo "::error::Set the VERACODE_SA_USERNAME_TEMPLATE variable to the rollout's username template (e.g. veracode-sa-{org})"
             exit 1
           fi
-          python script.py --apply --yes \
+          python bulk_integrator.py --apply --yes \
             --enterprise "$ENTERPRISE" --orgs-file targets.txt \
             --install-self --import-repo --install-app --fix-actions-allowlist \
             --set-teams-auto --create-teams \
