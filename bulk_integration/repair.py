@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .core import INTEGRATION_REPO_NAME, INTEGRATION_SOURCE_URL, tprint
+from .delivery import mark_new_repo
 from .github import (
     check_and_fix_default_branch,
     check_git_available,
@@ -260,6 +261,7 @@ def ensure_veracode_repo_imported(
                     details["status"] = "repo_created_and_imported"
                     details["import_method"] = "git_cli_auto"
                     details["_repo_confirmed_present"] = True
+                    mark_new_repo(org)
                     _run_post_import_steps()
                     return True, details
                 log(f"  [{org}] Warning: main branch not visible after 15 minutes - "

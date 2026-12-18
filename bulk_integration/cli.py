@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import io
 import json
 import os
+import re
 import shutil
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +27,16 @@ from .core import (
     env,
     tprint,
 )
-from .delivery import _dry_writes, _plan_results, _pr_branch_ready, _pr_lock, _pr_writes, pr_fallback_rows, set_plan
+from .delivery import (
+    _dry_writes,
+    _new_repos,
+    _plan_results,
+    _pr_branch_ready,
+    _pr_lock,
+    _pr_writes,
+    pr_fallback_rows,
+    set_plan,
+)
 from .discovery import OrgDiscoveryError, _read_orgs_file, list_orgs, list_orgs_for_app
 from .github import SECRET_VISIBILITIES, check_git_available, get_app_client_id, git_clone_bare
 from .http import _DRY_RUN, _rate_limiter, _veracode_rate_limiter, request
@@ -70,6 +83,10 @@ def main(argv: list[str] | None = None) -> None:
 
     ap.add_argument("--import-repo", action="store_true",
                     help="[apply] Create and import the 'veracode' repo if missing.")
+    ap.add_argument("--new-orgs-only", action="store_true",
+                    help="Only orgs that aren't onboarded yet: no 'veracode' repo (or an empty one). Orgs that "
+                         "have it are skipped and left as they are. With --install-self, orgs missing this App "
+                         "get it first and are then checked the same way. Needs --import-repo.")
     ap.add_argument("--install-app", action="store_true",
                     help=f"[apply] Install {APP_SLUG} on each org missing it via the GitHub Enterprise "
                          "Apps API. Requires GitHub App auth (GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY) "
@@ -243,6 +260,10 @@ def main(argv: list[str] | None = None) -> None:
         print("ERROR: --fix-repos and --import-repo are mutually exclusive in a single run.", file=sys.stderr)
         sys.exit(1)
 
+    if args.new_orgs_only and not args.import_repo:
+        print("ERROR: --new-orgs-only needs --import-repo (a new org gets the veracode repo first).", file=sys.stderr)
+        sys.exit(1)
+
     if args.apply and args.set_secrets:
         try:
             import nacl  # noqa: F401
@@ -289,6 +310,7 @@ def main(argv: list[str] | None = None) -> None:
     set_plan(plan)
     with _pr_lock:
         _dry_writes.clear()
+        _new_repos.clear()
         _plan_results.clear()
         _pr_writes.clear()
         _pr_branch_ready.clear()
@@ -364,8 +386,8 @@ def main(argv: list[str] | None = None) -> None:
     sa_email_template = (args.sa_email_template or "").strip() or None
     sa_username_template = (args.sa_username_template or "").strip() or _DEFAULT_SA_USERNAME_TEMPLATE
 
-    if do_provision_sa:
-        if not do_set_secrets:
+    if do_provision_sa or (args.dry_run and args.provision_service_accounts and args.set_secrets):
+        if not args.set_secrets:
             print("ERROR: --provision-service-accounts requires --set-secrets.", file=sys.stderr)
             sys.exit(1)
         if teams_mode == "none":
@@ -468,6 +490,8 @@ def main(argv: list[str] | None = None) -> None:
             if do_apply_repo:
                 yml_note = str(onboarding_yml_path.resolve()) if onboarding_yml_path else "NOT FOUND - import only, yml injection skipped"
                 print(f"    Onboarding YML      : {yml_note}")
+        if args.new_orgs_only:
+            print("  Orgs                  : only orgs without a veracode repo (the rest are skipped, nothing changed)")
         if do_set_teams:
             if args.set_teams_auto:
                 print("  Set teams in workflows: YES (auto - org name)")
@@ -715,7 +739,7 @@ def main(argv: list[str] | None = None) -> None:
         ("skip-iac-rbac", bool(args.skip_iac_rbac)), ("update-veracode-yml", do_update_yml),
         ("overwrite-teams", bool(args.overwrite_teams) and teams_mode != "none"),
         ("create-teams", do_create_teams), ("link-teams-to-workspaces", do_link_teams),
-        ("fix-repos", do_fix_repos),
+        ("fix-repos", do_fix_repos), ("new-orgs-only", bool(args.new_orgs_only)),
         ("secret-visibility=" + args.secret_visibility, do_set_secrets),
         ("upstream-ref=" + str(args.upstream_ref), do_update_yml or do_fix_repos),
     ) if on]
@@ -834,6 +858,7 @@ def main(argv: list[str] | None = None) -> None:
         app=app,
         do_install_app=do_install_app,
         do_install_self=do_install_self,
+        new_orgs_only=bool(args.new_orgs_only),
         do_fix_actions_allowlist=do_fix_actions_allowlist,
         do_add_app_bypass=do_add_app_bypass,
         dry_flags=dry_flags,
@@ -1015,6 +1040,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if do_install_self and (st.self_app_installed or st.self_app_install_failed):
         print(f"Self App Install: {st.self_app_installed} installed, {st.self_app_install_failed} failed")
+    if args.new_orgs_only:
+        print(f"New orgs only   : {st.new_orgs_skipped} already onboarded, skipped (nothing changed)")
 
     app_total = st.app_installed + st.app_missing
     if app_total > 0:
@@ -1044,7 +1071,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Planned changes : {len({r[0] for r in ctx.plan_rows})} org(s) would change with --apply "
               f"(see planned_changes.csv, planned_changes.diff)")
     if plan is not None:
-        made = sum(1 for r in plan_check if r[2] == "made")
+        made = sum(1 for r in plan_check if r[2].startswith("made"))
         print(f"Plan check      : {made} of {len(plan_check)} planned file change(s) made"
               + (f"; {len(plan_check) - made} not made (see plan_check.csv)" if made < len(plan_check) else ""))
 
@@ -1177,9 +1204,56 @@ def apply_startup_stops(args: argparse.Namespace, teams_on: bool) -> list[str]:
     return stops
 
 
-def _ask(prompt: str, default: str = "") -> str:
+_UI = {"color": False, "tick": "x", "cross": "x", "dot": "-", "arrow": ">"}
+
+
+def _ui_setup() -> None:
     try:
-        answer = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+        "\u2713\u2717\u00b7\u203a".encode(sys.stdout.encoding or "ascii")
+        _UI.update(tick="\u2713", cross="\u2717", dot="\u00b7", arrow="\u203a")
+    except (UnicodeEncodeError, LookupError):
+        pass
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel = ctypes.windll.kernel32
+            handle = kernel.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                return
+            if not mode.value & 4 and not kernel.SetConsoleMode(handle, mode.value | 4):
+                return
+        except Exception:
+            return
+    _UI["color"] = True
+
+
+def _c(text: str, *codes: str) -> str:
+    return f"\033[{';'.join(codes)}m{text}\033[0m" if _UI["color"] and text else text
+
+
+def _step(n: int, title: str, hint: str = "") -> None:
+    print(f"{_LF}{_c(f'[{n}/4]', '36', '1')} {_c(title, '1')}" + (f"   {_c(hint, '2')}" if hint else ""))
+
+
+def _menu(options: list[tuple[str, str]]) -> None:
+    width = max(len(label) for label, _hint in options)
+    for i, (label, hint) in enumerate(options, 1):
+        print(f"  {_c(str(i), '36')}  {label.ljust(width)}   {_c(hint, '2')}".rstrip())
+
+
+def _note(text: str, code: str = "33") -> None:
+    print(f"  {_c(text, code)}")
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    pad = prompt[:len(prompt) - len(prompt.lstrip())]
+    shown = f"{pad}{_c(_UI['arrow'], '36')} {prompt.lstrip()}{_c(f' [{default}]', '2') if default else ''}: "
+    try:
+        answer = input(shown).strip()
     except EOFError:
         answer = ""
     return answer or default
@@ -1189,13 +1263,127 @@ def _shown(argv: list[str]) -> str:
     return " ".join(f'"{a}"' if " " in a or not a else a for a in argv)
 
 
-def _run_main(argv: list[str]) -> int:
-    print(f"{_LF}> python {Path(sys.argv[0]).name} {_shown(argv)}{_LF}")
+class _RunLog:
+    """main()'s output for the guided run: all of it to a log file, one progress line on the terminal."""
+
+    _ORG = re.compile(r"\[(\d+)/(\d+) \([\d.]+%\)\] (?:Processing: )?(\S+)\s*$")
+
+    def __init__(self, path: Path, label: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = path.open("w", encoding="utf-8")
+        self.term, self.label = sys.stdout, label
+        self.live = sys.stdout.isatty()
+        self.lock = threading.Lock()
+        self.pending = ""
+        self.width = 0
+        self.started = time.monotonic()
+        self._status(f"{label}...")
+
+    def _status(self, text: str) -> None:
+        if self.live:
+            self.term.write("\r" + text.ljust(self.width))
+            self.term.flush()
+            self.width = len(text)
+
+    def write(self, text: str) -> int:
+        with self.lock:
+            self.file.write(text)
+            self.pending += text
+            *lines, self.pending = self.pending.split("\n")
+            for line in lines:
+                m = self._ORG.search(line)
+                if m and "starting:" not in line:
+                    self._status(f"{self.label}: org {m.group(1)} of {m.group(2)} ({m.group(3)})")
+        return len(text)
+
+    def flush(self) -> None:
+        self.file.flush()
+
+    def close(self) -> int:
+        self.file.close()
+        self._status("")
+        if self.live:
+            self.term.write("\r")
+        return int(time.monotonic() - self.started)
+
+
+def _run_main(argv: list[str], log: Path | None = None, label: str = "") -> int:
+    print(_c(f"{_LF}> python {Path(sys.argv[0]).name} {_shown(argv)}", "2"))
+    if log is None:
+        print()
+    run_log = _RunLog(log, label) if log else None
+    code = 0
     try:
-        main(argv)
+        with contextlib.redirect_stdout(run_log) if run_log else contextlib.nullcontext():
+            main(argv)
     except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-    return 0
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        if run_log:
+            secs = run_log.close()
+            mark = _c(_UI["tick"], "32") if code == 0 else _c("!", "33", "1")
+            print(f"{mark} {label} finished in {secs // 60}:{secs % 60:02d}   {_c(f'full output: {log}', '2')}")
+    return code
+
+
+def _latest(folder: Path, pattern: str) -> Path | None:
+    found = sorted(folder.glob(pattern))
+    return found[-1] if found else None
+
+
+def _report_entries(folder: Path) -> list[dict[str, Any]]:
+    path = _latest(folder, "audit_report_*.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path else []
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _failed_rows(folder: Path) -> list[list[str]]:
+    path = _latest(folder, "run_problems_*.csv")
+    return [r for r in _read_rows(path) if len(r) > 3 and r[1] == "failed"] if path else []
+
+
+def _outcome(entry: dict[str, Any]) -> str:
+    """What one org got in the apply, from its audit report entry."""
+    got = []
+    if (entry.get("veracode_repo") or {}).get("status") == "repo_created_and_imported":
+        got.append("repo imported")
+    if str((entry.get("teams_injection") or {}).get("action", "")).startswith("teams_updated"):
+        got.append("workflows updated")
+    if (entry.get("veracode_team_platform") or {}).get("action") == "created":
+        got.append("team created")
+    sa = entry.get("veracode_service_account") or {}
+    if sa.get("action") == "created":
+        got.append("service account created")
+    elif sa.get("credentials_generated"):
+        got.append("new service account key")
+    if (entry.get("secrets") or {}).get("status") == "set":
+        got.append("secrets set")
+    if str((entry.get("actions_allowlist") or {}).get("fix_action", "")).startswith("added"):
+        got.append("allowlist fixed")
+    if (entry.get("veracode_team_workspace_link") or {}).get("action") == "linked":
+        got.append("team linked")
+    return ", ".join(got)
+
+
+def _describe(step: str, target: str, change: str, how: str) -> tuple[str, str]:
+    """(mark, text) for one planned_changes.csv row in the guided review."""
+    if step == "file":
+        return "~", change
+    if step == "repo":
+        return "+", f"Create and import the {target} repo (its files are set up right after the import)"
+    if step == "org secrets":
+        return "+", f"Org secrets: {change}"
+    if step == "actions allowlist":
+        n = len(change[len("allow "):].split(", ")) if change.startswith("allow ") else 0
+        return "+", f"Actions allowlist: allow {n} Veracode action(s)" if n else f"Actions allowlist: {change}"
+    if step == "veracode team":
+        return "+", f"Veracode team {target} (created if it doesn't exist)"
+    if step == "team link":
+        return "+", f"Link team {target} to the org's SCA workspace (if not linked yet)"
+    return "+", f"{step[:1].upper()}{step[1:]}: {change or target}"
 
 
 def _read_rows(path: Path) -> list[list[str]]:
@@ -1205,18 +1393,21 @@ def _read_rows(path: Path) -> list[list[str]]:
         return [[c.lstrip("'") for c in row] for row in list(csv.reader(f))[1:]]
 
 
-def _guided_orgs(run_dir: Path) -> list[str]:
-    print(f"{_LF}Which orgs?")
-    print("  1) Orgs listed in a file (one per line)")
-    print("  2) Type the org names")
-    print("  3) Every org this login can reach")
+def _guided_orgs(run_dir: Path, task: str = "custom") -> list[str]:
+    onboard = task == "onboard"
+    _step(2, "Which orgs?")
+    options = [("Orgs listed in a file", "one name per line"), ("Type the org names", ""),
+               ("Every org this login can reach", "")]
+    if onboard:
+        options.append(("Every org not onboarded yet", "orgs that have the veracode repo are left as they are"))
+    _menu(options)
     while True:
-        choice = _ask("Choose", "1")
+        choice = _ask("Choose", "4" if onboard else "1")
         if choice == "1":
             path = _ask("Orgs file", "orgs.txt")
             if Path(path).is_file():
                 return ["--orgs-file", path]
-            print(f"  No file at {path}.")
+            _note(f"No file at {path}.")
         elif choice == "2":
             names = _ask("Org names (separated by spaces or commas)").replace(",", " ").split()
             if names:
@@ -1225,6 +1416,8 @@ def _guided_orgs(run_dir: Path) -> list[str]:
                 return ["--orgs-file", str(run_dir / "orgs.txt")]
         elif choice == "3":
             return []
+        elif choice == "4" and onboard:
+            return ["--new-orgs-only"]
 
 
 _GUIDED_FLAGS = {
@@ -1239,10 +1432,10 @@ _NEEDS_TEAM = {"create_teams", "secrets", "link"}
 
 
 def _guided_task() -> str:
-    print(f"{_LF}What do you want to do? Nothing changes before you review the dry run.")
-    print("  1) Onboard orgs (recommended setup; you can change it next)")
-    print("  2) Rotate the Veracode keys in the org secrets")
-    print("  3) Pick the changes myself")
+    _step(1, "What do you want to do?")
+    _menu([("Onboard orgs", "the recommended setup; you can change it next"),
+           ("Rotate Veracode keys", "the service account keys in each org's secrets"),
+           ("Pick the changes myself", "")])
     while True:
         choice = _ask("Choose", "1")
         if choice in ("1", "2", "3"):
@@ -1273,28 +1466,29 @@ def _guided_items(task: str, app: bool) -> list[list[Any]]:
     return items
 
 
-def _edit_items(title: str, items: list[list[Any]]) -> set[str]:
+def _edit_items(title: str, items: list[list[Any]], hint: str = "") -> set[str]:
     keys = {item[0] for item in items}
+    _step(3, title, hint)
     while True:
-        print(f"{_LF}{title}")
         for i, (_key, label, on) in enumerate(items, 1):
-            print(f"  {i}) [{'x' if on else ' '}] {label}")
+            mark = _c(_UI["tick"], "32") if on else _c(_UI["dot"], "2")
+            print(f"  {_c(str(i), '36')}  {mark}  {label if on else _c(label, '2')}")
         picked = _ask("Numbers to switch on or off, or Enter to go on").replace(",", " ").split()
         on = {key for key, _label, is_on in items if is_on}
         if not picked:
             if {"repo", "fix_repos"} <= on:
-                print("  Importing and repairing the repo don't run together: switch one off.")
+                _note("Importing and repairing the repo don't run together: switch one off.")
                 continue
             return on
         if not all(p.isdigit() and 1 <= int(p) <= len(items) for p in picked):
-            print(f"  Use numbers from 1 to {len(items)}.")
+            _note(f"Use numbers from 1 to {len(items)}.")
             continue
         for p in {int(p) for p in picked}:
             items[p - 1][2] = not items[p - 1][2]
         on = {key for key, _label, is_on in items if is_on}
         if "teams" in keys and "teams" not in on and on & _NEEDS_TEAM:
             next(item for item in items if item[0] == "teams")[2] = True
-            print("  Team creation, service accounts and team links need each org's team, so adding it stays on.")
+            _note("Team creation, service accounts and team links need each org's team, so adding it stays on.")
 
 
 def _ask_valid(prompt: str, default: str, problem: Any) -> str:
@@ -1303,22 +1497,22 @@ def _ask_valid(prompt: str, default: str, problem: Any) -> str:
         error = problem(value)
         if not error:
             return value
-        print(f"  {error}")
+        _note(error)
 
 
 def _guided_settings(task: str, on: set[str]) -> list[str]:
     rotate = task == "rotate"
     if rotate and "rotate" not in on:
         return []
-    print(f"{_LF}Settings (Enter keeps the value in brackets):")
+    _step(4, "Settings", "Enter keeps the value in brackets")
     argv: list[str] = []
     if "install" in on:
         slug = _ask("  Enterprise slug (Enter = the enterprise this App is installed on)")
         argv += (["--enterprise", slug] if slug else []) + ["--install-self", "--install-app"]
     argv += [flag for key in ("repo", "allowlist", "fix_repos") if key in on for flag in _GUIDED_FLAGS[key]]
     if rotate or "teams" in on:
-        print("  Team for each org (a team already in its workflows is kept and used instead):")
-        print("    1) the org name   2) a CSV file (org,teams); orgs not in it use their name")
+        print(f"  Team for each org   {_c('a team already in its workflows is kept and used instead', '2')}")
+        print(f"    {_c('1', '36')}  the org name   {_c('2', '36')}  a CSV file (org,teams); orgs not in it use their name")
         if _ask("  Choose", "1") == "2":
             argv += ["--set-teams-hybrid", _ask_valid("  Teams CSV file", "teams.csv",
                                                       lambda v: None if Path(v).is_file() else f"No file at {v}.")]
@@ -1329,8 +1523,9 @@ def _guided_settings(task: str, on: set[str]) -> list[str]:
     argv += [flag for key in ("create_teams", "link") if key in on for flag in _GUIDED_FLAGS[key]]
     per_org = rotate
     if "secrets" in on:
-        print("  Org secrets: 1) a service account per org, created and rotated by Bulk (recommended)")
-        print("               2) one shared service account from VERACODE_SA_API_ID / VERACODE_SA_API_KEY")
+        print("  Org secrets")
+        print(f"    {_c('1', '36')}  a service account per org, created and rotated by Bulk   {_c('recommended', '2')}")
+        print(f"    {_c('2', '36')}  one shared service account from VERACODE_SA_API_ID / VERACODE_SA_API_KEY")
         per_org = _ask("  Choose", "1") != "2"
     if rotate or "secrets" in on:
         argv.append("--set-secrets")
@@ -1340,7 +1535,7 @@ def _guided_settings(task: str, on: set[str]) -> list[str]:
                            ("" if email_default else ", e.g. appsec+veracode-{org}@company.com"), email_default,
                            lambda v: _validate_sa_template(v, "The email", require_email=True))
         if rotate:
-            print("  Use the username your orgs were onboarded with: Bulk finds each org's account by it.")
+            _note("Use the username your orgs were onboarded with: Bulk finds each org's account by it.", "2")
         user = _ask_valid("  Service account username", env("VERACODE_SA_USERNAME_TEMPLATE") or
                           _DEFAULT_SA_USERNAME_TEMPLATE, lambda v: _validate_sa_template(v, "The username"))
         days = _ask_valid("  Rotate existing keys that expire within how many days (all = every key)", "30",
@@ -1358,10 +1553,11 @@ def _guided_settings(task: str, on: set[str]) -> list[str]:
 
 
 def _guided_changes(task: str) -> list[str]:
-    titles = {"onboard": "Onboarding does this (Enter runs it like this):",
-              "rotate": "Key rotation does this (Enter runs it like this):",
-              "custom": "Switch on what should change:"}
-    on = _edit_items(titles[task], _guided_items(task, bool(os.environ.get("GITHUB_APP_ID"))))
+    titles = {"onboard": ("Onboarding steps", "Enter runs them like this; numbers switch them"),
+              "rotate": ("Key rotation steps", "Enter runs them like this; numbers switch them"),
+              "custom": ("What should change?", "numbers switch items on, Enter goes on")}
+    title, hint = titles[task]
+    on = _edit_items(title, _guided_items(task, bool(os.environ.get("GITHUB_APP_ID"))), hint)
     return _guided_settings(task, on)
 
 
@@ -1374,72 +1570,108 @@ def _guided_credential_stops(argv: list[str]) -> list[str]:
 def guided() -> None:
     """`python bulk_integrator.py` in a terminal with no options: choose orgs and changes, review the dry run, then make
     exactly the changes it listed (--apply --plan)."""
-    print("Veracode Bulk Integration: guided run")
+    _ui_setup()
+    print(f"{_c('Veracode Bulk Integration', '1')}{_c(' - guided run', '2')}")
     if os.environ.get("GITHUB_APP_ID"):
-        print(f"Login: GitHub App {os.environ['GITHUB_APP_ID']} (GITHUB_APP_ID)")
+        print(f"Signed in with GitHub App {os.environ['GITHUB_APP_ID']} (GITHUB_APP_ID)")
     elif os.environ.get("GITHUB_TOKEN"):
-        print("Login: the token in GITHUB_TOKEN")
+        print("Signed in with the token in GITHUB_TOKEN")
     else:
-        print("No GitHub login found: set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, or GITHUB_TOKEN, in this window, "
-              "then run it again.")
+        print(_c("No GitHub login found: set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, or GITHUB_TOKEN, in this window, "
+                 "then run it again.", "31"))
         sys.exit(1)
+    print(_c("Nothing changes until you have reviewed the dry run and typed the number of orgs.", "2"))
     run_dir = Path("bulk-runs") / datetime.now().strftime("%Y%m%d_%H%M%S")
     task = _guided_task()
-    argv = _guided_orgs(run_dir) + _guided_changes(task)
+    argv = _guided_orgs(run_dir, task) + _guided_changes(task)
     workers = _ask("  Orgs to work on at once (1-10)", "4")
     if workers.isdigit() and 1 < int(workers) <= 10:
         argv += ["--workers", workers]
     stops = _guided_credential_stops(argv)
     if stops:
-        print(f"{_LF}Before this can run:")
+        print(f"{_LF}{_c('Before this can run:', '31', '1')}")
         for stop in stops:
             print(f"  - {stop}")
         print("Set them in this window, then run it again.")
         sys.exit(1)
     dry, applied = run_dir / "dry-run", run_dir / "apply"
-    code = _run_main(["--dry-run", *argv, "--out", str(dry)])
+    code = _run_main(["--dry-run", *argv, "--out", str(dry)], run_dir / "dry-run.log", "Dry run (reads only)")
     if not (dry / "plan.json").exists():
-        print(f"{_LF}The dry run stopped before it made a plan (exit code {code}); see the messages above.")
+        tail = (run_dir / "dry-run.log").read_text(encoding="utf-8").splitlines()[-15:]
+        print(_LF.join(f"  {_c(line, '2')}" for line in tail))
+        print(_c(f"The dry run stopped before it made a plan (exit code {code}); see {run_dir / 'dry-run.log'}.", "31"))
         sys.exit(code or 1)
     plan = json.loads((dry / "plan.json").read_text(encoding="utf-8"))
     orgs = sorted(o for o, info in plan["orgs"].items() if info.get("steps"))
-    print(f"{_LF}{'=' * 60}")
+    entries = _report_entries(dry)
+    skipped = [e.get("org") for e in entries if (e.get("new_orgs_only") or {}).get("action") == "skipped"]
+    failed = _failed_rows(dry)
+    same = len(entries) - len(orgs) - len(skipped) - len({r[0] for r in failed} - set(orgs))
+    parts = [f"{len(orgs)} org(s) to change"]
+    parts += [f"{len(skipped)} already onboarded, left as they are"] if skipped else []
+    parts += [f"{same} with nothing to change"] if same > 0 else []
+    parts += [_c(f"{len({r[0] for r in failed})} with problems", "31")] if failed else []
+    print(f"{_LF}{_c('Review', '36', '1')}   {' - '.join(parts)}")
     if not orgs:
         print("Nothing to change. Every org already matches.")
         sys.exit(code)
     by_org: dict[str, list[list[str]]] = {}
     for row in _read_rows(dry / "planned_changes.csv"):
         by_org.setdefault(row[0], []).append(row)
-    print(f"The dry run lists changes in {len(orgs)} org(s):")
     for org in orgs[:25]:
-        print(f"  {org}")
-        for _org, step, target, change, how in by_org.get(org, []):
-            print(f"    - {step}: {target or change}" + (f" ({how})" if how else ""))
+        print(f"{_LF}  {_c(org, '1')}")
+        rows = sorted(by_org.get(org, []), key=lambda r: r[1] == "file")
+        for _org, step, target, change, how in rows:
+            mark, text = _describe(step, target, change, how)
+            print(f"    {_c(mark, '32' if mark == '+' else '33')} {text}")
+        how = next((r[4] for r in rows if r[1] == "file" and r[4]), "")
+        if how:
+            print(f"      {_c(f'files: {how}', '2')}")
     if len(orgs) > 25:
-        print(f"  ... {len(orgs) - 25} more in {dry / 'planned_changes.csv'}")
-    if code:
-        print(f"Some orgs had problems (exit code {code}): see {dry} (run_summary_*.txt).")
+        print(f"{_LF}  ... {len(orgs) - 25} more in {dry / 'planned_changes.csv'}")
+    if failed:
+        print(f"{_LF}  {_c('Problems (these orgs need a look; see run_summary_*.txt):', '31')}")
+        for org, _kind, where, detail, *_rest in failed[:10]:
+            print(f"    {_c('!', '31')} {org}: {where}: {detail}")
+    print(f"{_LF}  {_c('Details:', '2')} {dry / 'planned_changes.csv'}")
     diff_path = dry / "planned_changes.diff"
-    if _ask("Show every file change line by line? (y/n)", "n").lower().startswith("y"):
+    if not any(row[1] == "file" for rows in by_org.values() for row in rows):
+        pass
+    elif _ask("Show every file change line by line? (y/n)", "n").lower().startswith("y"):
         print(diff_path.read_text(encoding="utf-8"))
     else:
-        print(f"Line by line: {diff_path}")
+        print(f"  {_c('Line by line:', '2')} {diff_path}")
     later = (f"python {Path(sys.argv[0]).name} --apply --plan {_shown([str(dry / 'plan.json')])} {_shown(argv)} "
              f"--out {_shown([str(applied)])}")
     answer = _ask(f"{_LF}Type {len(orgs)} to make exactly these changes in {len(orgs)} org(s), or press Enter to stop")
     if answer != str(len(orgs)):
         print(f"Stopped; nothing was changed. To apply this plan later:{_LF}  {later}")
         sys.exit(0)
-    code = _run_main(["--apply", "--yes", "--plan", str(dry / "plan.json"), *argv, "--out", str(applied)])
+    code = _run_main(["--apply", "--yes", "--plan", str(dry / "plan.json"), *argv, "--out", str(applied)],
+                     run_dir / "apply.log", "Apply")
     rows = _read_rows(applied / "plan_check.csv")
-    missed = [r for r in rows if r[2] != "made"]
-    print(f"{_LF}{'=' * 60}")
-    print(f"{len(rows) - len(missed)} of {len(rows)} planned file change(s) made.")
+    missed = [r for r in rows if not r[2].startswith("made")]
+    problems: dict[str, list[str]] = {}
+    for org, _kind, where, detail, *_rest in _failed_rows(applied):
+        problems.setdefault(org, []).append(f"{where}: {detail}")
+    done = [o for o in orgs if o not in problems]
+    got = {e.get("org"): _outcome(e) for e in _report_entries(applied)}
+    summary = f"{len(done)} org(s) changed" + (f" - {len(problems)} failed" if problems else "")
+    print(f"{_LF}{_c('Done', '32' if not problems else '33', '1')}   {summary}")
+    for org in orgs[:25]:
+        if org in problems:
+            print(f"  {_c(_UI['cross'], '31')} {org}: {problems[org][0]}")
+        else:
+            print(f"  {_c(_UI['tick'], '32')} {org}" + (f"   {_c(got[org], '2')}" if got.get(org) else ""))
+    if len(orgs) > 25:
+        print(f"  ... {len(orgs) - 25} more in {applied}")
+    if rows:
+        print(f"  File changes: {len(rows) - len(missed)} of {len(rows)} made")
     for org, path, result in missed[:25]:
-        print(f"  {org}: {path}: {result}")
-    if missed:
-        print(f"All results: {applied / 'plan_check.csv'}. Run the guided run again to review what is left.")
-    print(f"Reports: {applied}")
+        print(f"    {_c('!', '33')} {org}: {path}: {result}")
+    if missed or problems:
+        print(f"  Run the guided run again to review what is left ({applied / 'plan_check.csv'}).")
+    print(f"  {_c('Reports:', '2')} {applied}")
     sys.exit(code)
 
 

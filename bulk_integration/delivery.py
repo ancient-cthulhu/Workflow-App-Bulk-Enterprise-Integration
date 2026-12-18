@@ -43,6 +43,14 @@ _plan: dict[str, Any] | None = None  # --plan: the reviewed dry run; file writes
 _plan_results: list[list[str]] = []  # [org, file, result] in a --plan run
 
 
+_new_repos: set[str] = set()  # orgs whose veracode repo this run created and imported
+
+
+def mark_new_repo(org: str) -> None:
+    with _pr_lock:
+        _new_repos.add(org)
+
+
 PLAN_VERSION = 1
 
 
@@ -113,6 +121,12 @@ def put_contents(url: str, token: str, payload: dict[str, Any],
     planned = None
     if m["repo"] == INTEGRATION_REPO_NAME:
         planned = ((_plan["orgs"].get(org) or {}).get("files") or {}).get(path)
+    if planned is None and org in _new_repos and "repo" in ((_plan["orgs"].get(org) or {}).get("steps") or []):
+        r = _put_contents_live(url, token, payload, log)
+        with _pr_lock:
+            _plan_results.append([org, path, "made (new repo)" if r.status_code in (200, 201)
+                                  else f"failed: HTTP {r.status_code}"])
+        return r
     if planned is None:
         reason = "the dry run did not list this change"
     elif planned.get("before") != before:
