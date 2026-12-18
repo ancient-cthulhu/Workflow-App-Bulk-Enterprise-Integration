@@ -271,10 +271,6 @@ class GitHubAppAuth:
         """A valid installation token (ghs_...) for org, minted at most once per ~50 min."""
         return self._entry(org)[0]
 
-    def permissions(self, org: str) -> dict:
-        """Permissions granted to the org's token, e.g. {'contents': 'write', 'workflows': 'write'}."""
-        return dict(self._entry(org)[2])
-
     def _entry(self, org: str):
         key = org.lower()
         entry = self._cached(key)
@@ -364,18 +360,6 @@ class GitHubAppAuth:
         key = enterprise.lower()
         with self._org_lock(f"enterprise:{key}"):
             self._enterprise_tokens.pop(key, None)
-
-    def bot_identity(self, token: str | None = None) -> tuple:
-        """(login, noreply email) of the App's bot user, for commit authorship.
-        Pass an installation token where anonymous API reads are disabled (GHES private mode)."""
-        slug = self.app().get("slug") or ""
-        if not slug:
-            raise AppAuthError("GET /app returned no slug")
-        login = f"{slug}[bot]"
-        data, _ = self._call("GET", f"/users/{urllib.parse.quote(login)}", token, ok404=True)
-        if not data or not data.get("id"):
-            raise AppAuthError(f"cannot look up the bot user {login}")
-        return login, f"{data['id']}+{login}@users.noreply.github.com"
 
     @staticmethod
     def _epoch(value) -> float:
