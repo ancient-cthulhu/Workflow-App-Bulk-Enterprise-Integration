@@ -152,6 +152,13 @@ Recommended setup: an enterprise GitHub App and a Veracode service account per o
    python bulk_integrator.py --apply --plan new-dry/plan.json --new-orgs-only $FLAGS --workers 5 --out new-apply
    ```
 
+8. **Fix gaps in every org:** the same two commands without `--orgs-file` (the guided run's **2) Fix orgs**). Each step changes only what's missing (repo, app, Actions allowlist, teams, platform team, secrets and service account, team link), so healthy orgs get no changes and the dry run lists only the orgs that need something. A repo that exists but is broken (no `main`, workflows deleted) needs a separate [`--fix-repos`](#fix-existing-repos) run.
+
+   ```bash
+   python bulk_integrator.py --dry-run $FLAGS --workers 5 --out fix-dry
+   python bulk_integrator.py --apply --plan fix-dry/plan.json $FLAGS --workers 5 --out fix-apply
+   ```
+
 > **Shared service account instead?** Leave out `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY`.
 >
 > **Classic PAT instead of an App?** Leave out `--install-self` and `--install-app`, and install `veracode-workflow-app` from `out/manual_install_links.csv`.
@@ -176,8 +183,9 @@ Run `python bulk_integrator.py` with no options in a terminal. Export the creden
 ```text
 What do you want to do? Nothing changes before you review the dry run.
   1) Onboard orgs (recommended setup; you can change it next)
-  2) Rotate the Veracode keys in the org secrets
-  3) Pick the changes myself
+  2) Fix orgs (check every org and fix only what's missing)
+  3) Rotate the Veracode keys in the org secrets
+  4) Pick the changes myself
 ```
 
 Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can reach; **Onboard** adds "every org not onboarded yet", its default, which is `--new-orgs-only`) and shows a checklist with the recommended items ticked. Press Enter to keep it, or type item numbers to switch them on or off:
@@ -193,7 +201,7 @@ Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can 
 |Link each org's team to its SCA workspace|Yes|`--link-teams-to-workspaces`|
 |Push the latest `veracode.yml` (each org's runner and build settings are kept)|No|`--update-veracode-yml`|
 
-**Rotate** rotates each org's service account key if it is missing, expired or expires soon, and leaves the agent token and the IaC workflow alone (switch on "Also replace the SCA agent token" to rotate that too). **Pick the changes myself** shows the same checklist with nothing ticked, plus repairing the repo (`--fix-repos`) and, with a GitHub App, the bypass for Bulk's PR (`--add-app-bypass`).
+**Fix orgs** runs the same steps on every org; each changes only what's missing, so healthy orgs get no changes and the review lists only the orgs that need something. **Rotate** rotates each org's service account key if it is missing, expired or expires soon, and leaves the agent token and the IaC workflow alone (switch on "Also replace the SCA agent token" to rotate that too). **Pick the changes myself** shows the same checklist with nothing ticked, plus repairing the repo (`--fix-repos`) and, with a GitHub App, the bypass for Bulk's PR (`--add-app-bypass`).
 
 Next come only the settings the ticked items need, each with a default you keep by pressing Enter:
 
@@ -383,7 +391,7 @@ python bulk_integrator.py --dry-run $FLAGS --out rotate-dry
 python bulk_integrator.py --apply --plan rotate-dry/plan.json $FLAGS --out rotate-apply
 ```
 
-The same run is **2) Rotate** in the [guided run](#guided-run), and weekly in `rotate-keys.yml` ([App](examples/github-app/rotate-keys.yml), [PAT](examples/pat/rotate-keys.yml)). Drop `--rotate-expiring-days 30` to rotate every org's key. Orgs whose scan workflows have no team yet get it added; the dry run lists those files.
+The same run is **3) Rotate** in the [guided run](#guided-run), and weekly in `rotate-keys.yml` ([App](examples/github-app/rotate-keys.yml), [PAT](examples/pat/rotate-keys.yml)). Drop `--rotate-expiring-days 30` to rotate every org's key. Orgs whose scan workflows have no team yet get it added; the dry run lists those files.
 
 **One shared account instead:** leave out `--provision-service-accounts` and its options, and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY` ([Veracode Credentials](#veracode-credentials) lists the roles it needs).
 
@@ -517,7 +525,7 @@ A dry run takes the same flags as the apply it previews and makes the same decis
 
 A dry run with action flags also warns when a Veracode credential the apply needs isn't set ([Veracode Credentials](#veracode-credentials)), and stops (exit `1`) on App-only flags without GitHub App sign-in, and on `--set-secrets --provision-service-accounts` without a service account email, as the apply would.
 
-`plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`, plus `made (new repo)` for the follow-up changes in a repo the run imported. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet (listed as `would_create_if_missing`).
+`plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`, plus `made (new repo)` for the follow-up changes in a repo the run imported. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet. With Veracode credentials set, the dry run looks up each org's team and team link and lists only missing ones (`would_create`, `would_link`); without credentials, or when the org's workspace or team doesn't exist yet, they are listed as `would_create_if_missing` / `would_link_if_not_linked`.
 
 ### Checkpoints, Workers and Rate Limits
 

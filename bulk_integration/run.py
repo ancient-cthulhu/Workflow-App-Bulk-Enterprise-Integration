@@ -59,6 +59,7 @@ from .veracode import (
     ensure_veracode_team,
     generate_veracode_user_credentials,
     get_veracode_user_credential_expiry,
+    team_link_status,
     verify_veracode_credentials,
 )
 from .veracode_yml import update_veracode_yml_in_repo
@@ -100,6 +101,8 @@ class RunContext:
     do_install_app: bool = False
     do_install_self: bool = False
     new_orgs_only: bool = False
+    dry_team_check: tuple[str, str] | None = None
+    dry_link_check: tuple[str, str] | None = None
     do_fix_actions_allowlist: bool = False
     do_add_app_bypass: bool = False
     dry_flags: frozenset[str] = frozenset()
@@ -722,9 +725,14 @@ def process_org(
 
     # --- Veracode platform team creation (Identity API) -----------------------
     if "create_teams" in ctx.dry_flags and teams_value:
-        entry["veracode_team_platform"] = {
-            "team_name": teams_value, "team_id": None,
-            "action": "skipped_existing_teams" if existing_org_teams else "would_create_if_missing"}
+        team_action, found_id = "skipped_existing_teams" if existing_org_teams else "would_create_if_missing", None
+        if not existing_org_teams and ctx.dry_team_check:
+            try:
+                found_id = _find_veracode_team_by_name(teams_value, *ctx.dry_team_check, log=buf.add)
+                team_action = "already_exists" if found_id else "would_create"
+            except VeracodeLookupError:
+                pass
+        entry["veracode_team_platform"] = {"team_name": teams_value, "team_id": found_id, "action": team_action}
     elif ctx.do_create_teams and existing_org_teams:
         entry["veracode_team_platform"] = {"team_name": teams_value, "team_id": None,
                                            "action": "skipped_existing_teams", "existing": existing_org_teams}
@@ -1291,8 +1299,10 @@ def process_org(
 
     # --- Link team to SCA workspace (independent, idempotent) -----------------
     if "link_teams_to_workspaces" in ctx.dry_flags and teams_value:
-        entry["veracode_team_workspace_link"] = {"workspace": org, "team_name": teams_value,
-                                                 "action": "would_link_if_not_linked"}
+        link_action = "would_link_if_not_linked"
+        if ctx.dry_link_check:
+            link_action = team_link_status(org, teams_value, *ctx.dry_link_check, log=buf.add)
+        entry["veracode_team_workspace_link"] = {"workspace": org, "team_name": teams_value, "action": link_action}
     if ctx.do_link_teams and teams_value and ctx.veracode_api_id and ctx.veracode_api_key:
         try:
             _link_ok, link_action = ensure_team_linked_to_workspace(

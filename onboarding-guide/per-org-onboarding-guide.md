@@ -164,7 +164,8 @@ Every operation is safe to re-run. Keep the same `--orgs-file` and teams flag yo
 |Start from a specific org|The Step 2 apply command + `--skip-to ORG`|
 |Repos look wrong (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file orgs.txt`, then `--apply --fix-repos` with your teams flag|
 |Turn on static build gating later|Edit `veracode.yml`, then `--apply --orgs-file orgs.txt --update-veracode-yml my-veracode.yml`|
-|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../README.md#per-org-service-accounts---provision-service-accounts)|
+|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **3) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../README.md#per-org-service-accounts---provision-service-accounts)|
+|Fix whatever is missing (repo, app, allowlist, teams, secrets)|`python bulk_integrator.py` → **2) Fix orgs**, or run the Step 2 commands again: each step changes only what's missing|
 |Rotate shared SA credentials|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file orgs.txt --set-secrets --skip-agent-token`|
 |Onboard additional orgs|List them in `orgs.txt` and run the Step 2 commands with `--new-orgs-only` added: listed orgs that already have the `veracode` repo are skipped and left as they are|
 
