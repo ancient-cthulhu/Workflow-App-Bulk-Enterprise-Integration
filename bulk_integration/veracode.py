@@ -832,6 +832,26 @@ def _workspace_has_team(
     return any(str(t.get("id")) == sca_team_id for t in teams)
 
 
+def team_link_status(
+    org_name: str,
+    team_name: str,
+    api_id: str,
+    api_key: str,
+    log: Callable[[str], None] = tprint,
+) -> str:
+    """Dry run: 'already_linked', 'would_link', or 'would_link_if_not_linked' when the workspace or team doesn't
+    exist yet or a lookup failed. Reads only."""
+    try:
+        workspace_id = _find_workspace_by_name(org_name, api_id, api_key, log)
+        team_id = _find_sca_team_id(team_name, api_id, api_key, log) if workspace_id else None
+    except VeracodeLookupError:
+        return "would_link_if_not_linked"
+    if not workspace_id or not team_id:
+        return "would_link_if_not_linked"
+    linked = _workspace_has_team(workspace_id, team_id, api_id, api_key, log)
+    return "already_linked" if linked else "would_link" if linked is False else "would_link_if_not_linked"
+
+
 def ensure_team_linked_to_workspace(
     org_name: str,
     team_name: str,

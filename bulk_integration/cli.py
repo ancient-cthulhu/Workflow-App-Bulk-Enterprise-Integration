@@ -452,6 +452,14 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         for stop in apply_startup_stops(args, teams_mode != "none"):
             print(f"[WARNING] --apply with these flags would stop at startup: {stop}")
+    dry_team_check = dry_link_check = None
+    if "create_teams" in dry_flags:
+        pair = (env("VERACODE_ADMIN_API_ID"), env("VERACODE_ADMIN_API_KEY"))
+        pair = pair if all(pair) else (env("VERACODE_API_ID"), env("VERACODE_API_KEY"))
+        dry_team_check = pair if all(pair) else None
+    if "link_teams_to_workspaces" in dry_flags:
+        pair = (env("VERACODE_API_ID"), env("VERACODE_API_KEY"))
+        dry_link_check = pair if all(pair) else None
 
     if admin_api_id:
         print("[veracode] Identity API (users, teams, API keys): VERACODE_ADMIN_API_ID"
@@ -859,6 +867,8 @@ def main(argv: list[str] | None = None) -> None:
         do_install_app=do_install_app,
         do_install_self=do_install_self,
         new_orgs_only=bool(args.new_orgs_only),
+        dry_team_check=dry_team_check,
+        dry_link_check=dry_link_check,
         do_fix_actions_allowlist=do_fix_actions_allowlist,
         do_add_app_bypass=do_add_app_bypass,
         dry_flags=dry_flags,
@@ -1380,9 +1390,11 @@ def _describe(step: str, target: str, change: str, how: str) -> tuple[str, str]:
         n = len(change[len("allow "):].split(", ")) if change.startswith("allow ") else 0
         return "+", f"Actions allowlist: allow {n} Veracode action(s)" if n else f"Actions allowlist: {change}"
     if step == "veracode team":
-        return "+", f"Veracode team {target} (created if it doesn't exist)"
+        return "+", (f"Create Veracode team {target}" if change == "would_create"
+                     else f"Veracode team {target} (created if it doesn't exist)")
     if step == "team link":
-        return "+", f"Link team {target} to the org's SCA workspace (if not linked yet)"
+        return "+", (f"Link team {target} to the org's SCA workspace" if change == "would_link"
+                     else f"Link team {target} to the org's SCA workspace (if not linked yet)")
     return "+", f"{step[:1].upper()}{step[1:]}: {change or target}"
 
 
@@ -1402,7 +1414,7 @@ def _guided_orgs(run_dir: Path, task: str = "custom") -> list[str]:
         options.append(("Every org not onboarded yet", "orgs that have the veracode repo are left as they are"))
     _menu(options)
     while True:
-        choice = _ask("Choose", "4" if onboard else "1")
+        choice = _ask("Choose", "4" if onboard else "3" if task == "fix" else "1")
         if choice == "1":
             path = _ask("Orgs file", "orgs.txt")
             if Path(path).is_file():
@@ -1433,20 +1445,21 @@ _NEEDS_TEAM = {"create_teams", "secrets", "link"}
 
 def _guided_task() -> str:
     _step(1, "What do you want to do?")
-    _menu([("Onboard orgs", "the recommended setup; you can change it next"),
+    _menu([("Onboard orgs", "new orgs, the recommended setup; you can change it next"),
+           ("Fix orgs", "check every org and fix only what's missing"),
            ("Rotate Veracode keys", "the service account keys in each org's secrets"),
            ("Pick the changes myself", "")])
     while True:
         choice = _ask("Choose", "1")
-        if choice in ("1", "2", "3"):
-            return {"1": "onboard", "2": "rotate", "3": "custom"}[choice]
+        if choice in ("1", "2", "3", "4"):
+            return {"1": "onboard", "2": "fix", "3": "rotate", "4": "custom"}[choice]
 
 
 def _guided_items(task: str, app: bool) -> list[list[Any]]:
     if task == "rotate":
         return [["rotate", "Rotate each org's service account key if it is missing, expired or expires soon", True],
                 ["agent", "Also replace the SCA agent token (VERACODE_AGENT_TOKEN)", False]]
-    on = task == "onboard"
+    on = task in ("onboard", "fix")
     items: list[list[Any]] = [["repo", "Create and import the veracode repo where it is missing", on]]
     if app:
         items.append(["install", "Install the Veracode Workflow App and this App through the enterprise", on])
@@ -1554,6 +1567,7 @@ def _guided_settings(task: str, on: set[str]) -> list[str]:
 
 def _guided_changes(task: str) -> list[str]:
     titles = {"onboard": ("Onboarding steps", "Enter runs them like this; numbers switch them"),
+              "fix": ("Fix steps", "each changes only what's missing; numbers switch them"),
               "rotate": ("Key rotation steps", "Enter runs them like this; numbers switch them"),
               "custom": ("What should change?", "numbers switch items on, Enter goes on")}
     title, hint = titles[task]

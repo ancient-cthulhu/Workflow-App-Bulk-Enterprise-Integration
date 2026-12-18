@@ -174,7 +174,8 @@ Copy [examples/onboard-new-orgs.yml](../../examples/pat/onboard-new-orgs.yml) an
 |---|---|
 |Interrupted or partial failures|The Step 3 apply command + `--continue`|
 |Onboard new orgs only (no `veracode` repo yet)|`python bulk_integrator.py` → **1) Onboard orgs** (default: every org not onboarded yet), or the Step 3 commands with `--new-orgs-only` instead of `--orgs-file`|
-|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **2) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
+|Rotate expiring per-org SA keys|`python bulk_integrator.py` → **3) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
+|Fix whatever is missing in every org (repo, app, allowlist, teams, secrets)|`python bulk_integrator.py` → **2) Fix orgs**, or the Step 3 commands without `--orgs-file`: each step changes only what's missing|
 |Rotate a shared SA|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file rollout-orgs.txt --set-secrets --skip-agent-token`|
 |Repair existing repos (default branch, `veracode.yml`, teams)|`--dry-run --fix-repos --orgs-file rollout-orgs.txt`, then `--apply --fix-repos ...` (mutually exclusive with `--import-repo`)|
 |Enable static build gating later|Edit `veracode.yml`, then `--apply --orgs-file rollout-orgs.txt --update-veracode-yml my-veracode.yml`|
