@@ -96,10 +96,10 @@ FLAGS="--enterprise YOUR-ENTERPRISE --install-self --import-repo --install-app -
   --set-teams-auto --create-teams --link-teams-to-workspaces \
   --set-secrets --provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30"
 python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
-python bulk_integrator.py --apply --plan pilot-dry/plan.json --orgs-file pilot.txt $FLAGS --out pilot-apply
+python bulk_integrator.py --apply --orgs-file pilot.txt $FLAGS --out pilot-apply
 ```
 
-Read `pilot-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`) before the apply; it makes exactly those changes. The guided run does the same: `python bulk_integrator.py`, **1) Onboard orgs**, then type the pilot org.
+Read `pilot-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`) before the apply. The guided run does the same: `python bulk_integrator.py`, **1) Onboard orgs**, then type the pilot org.
 
 Then check the pilot org:
 1. Open `pilot-apply/audit_report_<timestamp>.json` and confirm:
@@ -126,7 +126,7 @@ Once the pilot scan succeeds, run the same two commands against your reviewed `r
 
 ```bash
 python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-dry
-python bulk_integrator.py --apply --plan rollout-dry/plan.json --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-apply
+python bulk_integrator.py --apply --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-apply
 ```
 
 ### What Each Flag Guarantees

@@ -15,7 +15,7 @@ For each org it can:
 - **Set credentials:** provision and rotate a team-scoped Veracode API service account per org, set the org Actions secrets and the SCA workspace and agent token, and link the team to the workspace.
 - **Repair and update:** fix the default branch, missing files and `veracode.yml` in orgs onboarded earlier.
 
-Nothing is written without `--apply` (the guided run adds it after you confirm). The dry run lists every change line by line, `--apply --plan` makes exactly those changes, and teams and runner settings an org already has are kept.
+Nothing is written without `--apply` (the guided run adds it after you confirm). The dry run lists every change line by line, and teams and runner settings an org already has are kept.
 
 |Scenario|Start with|Auth|Automation|
 |---|---|---|---|
@@ -131,14 +131,14 @@ Recommended setup: an enterprise GitHub App and a Veracode service account per o
    cp out/orgs.txt rollout-orgs.txt   # review this copy; every dry run rewrites out/orgs.txt
    ```
 
-4. **Pilot one org:** put it in `pilot.txt`, dry-run the full command, read `pilot-dry/planned_changes.diff`, then apply exactly that plan.
+4. **Pilot one org:** put it in `pilot.txt`, dry-run the full command, read `pilot-dry/planned_changes.diff`, then apply with the same flags.
 
    ```bash
    FLAGS="--enterprise YOUR-ENTERPRISE --install-self --import-repo --install-app --fix-actions-allowlist \
      --set-teams-auto --create-teams --set-secrets --provision-service-accounts --rotate-expiring-days 30 \
      --link-teams-to-workspaces"
    python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
-   python bulk_integrator.py --apply --plan pilot-dry/plan.json --orgs-file pilot.txt $FLAGS --out pilot-apply
+   python bulk_integrator.py --apply --orgs-file pilot.txt $FLAGS --out pilot-apply
    ```
 
 5. **Roll out:** the same two commands with `--orgs-file rollout-orgs.txt --workers 5`. If the apply is interrupted, re-run it with `--continue`.
@@ -149,14 +149,14 @@ Recommended setup: an enterprise GitHub App and a Veracode service account per o
 
    ```bash
    python bulk_integrator.py --dry-run --new-orgs-only $FLAGS --workers 5 --out new-dry
-   python bulk_integrator.py --apply --plan new-dry/plan.json --new-orgs-only $FLAGS --workers 5 --out new-apply
+   python bulk_integrator.py --apply --new-orgs-only $FLAGS --workers 5 --out new-apply
    ```
 
-8. **Fix gaps in every org:** the same two commands without `--orgs-file` (the guided run's **2) Fix orgs**). Each step changes only what's missing (repo, app, Actions allowlist, teams, platform team, secrets and service account, team link), so healthy orgs get no changes and the dry run lists only the orgs that need something. A repo that exists but is broken (no `main`, workflows deleted) needs a separate [`--fix-repos`](#fix-existing-repos) run.
+8. **Fix gaps in every org:** the same two commands without `--orgs-file` (the guided run's **2) Fix orgs**). Each step changes only what's missing (repo, app, Actions allowlist, teams, platform team, secrets and service account, team link), so healthy orgs get no changes and the dry run lists only the orgs that need something. A `veracode` repo without `default-veracode.yml` (one Bulk didn't onboard) also gets the onboarding [`veracode.yml`](#veracodeyml), build gating included; the org's runner and build settings are kept, and the dry run lists the file. A repo that exists but is broken (no `main`, workflows deleted) needs a separate [`--fix-repos`](#fix-existing-repos) run.
 
    ```bash
    python bulk_integrator.py --dry-run $FLAGS --workers 5 --out fix-dry
-   python bulk_integrator.py --apply --plan fix-dry/plan.json $FLAGS --workers 5 --out fix-apply
+   python bulk_integrator.py --apply $FLAGS --workers 5 --out fix-apply
    ```
 
 > **Shared service account instead?** Leave out `--provision-service-accounts` and `--rotate-expiring-days 30`, and export `VERACODE_SA_API_ID`/`VERACODE_SA_API_KEY`.
@@ -174,7 +174,7 @@ These are the mistakes that break scans or reach further than intended:
 5. **Actions policies:** `--fix-actions-allowlist` never changes `local_only` or `actions_disabled`; fix those in `Settings > Actions > General`.
 6. **Agent token rotation:** re-running `--set-secrets` replaces `VERACODE_AGENT_TOKEN`. Pass `--skip-agent-token` to rotate only `VERACODE_API_ID`/`KEY`, or `--rotate-expiring-days 30` with `--provision-service-accounts` to leave healthy orgs alone.
 7. **Human Veracode Administrator:** SCA workspaces, agent tokens and team links need one. Identity-only runs (`--create-teams`, or `--set-secrets --provision-service-accounts --skip-agent-token`) also accept an API service account with Admin API.
-8. **Pilot one org first:** dry-run your full command on a one-org `pilot.txt`, read `planned_changes.diff`, and apply that plan with `--apply --plan`.
+8. **Pilot one org first:** dry-run your full command on a one-org `pilot.txt`, read `planned_changes.diff`, then apply with the same flags.
 
 ### Guided Run
 
@@ -215,7 +215,7 @@ Next come only the settings the ticked items need, each with a default you keep 
 |Enterprise slug (App installs)|The enterprise the App is installed on|
 |Orgs to work on at once|4|
 
-It then runs the dry run, lists every change per org, and applies exactly that list with `--plan` after you type the number of orgs. Each command it runs is printed first, so you can repeat it without the questions. While they run you see one progress line; their full output goes to `bulk-runs/<time>/dry-run.log` and `apply.log`, and the end shows what each org got. Colors are off when `NO_COLOR` is set.
+It then runs the dry run, lists every change per org, and applies to the orgs it listed after you type how many there are. Each command it runs is printed first, so you can repeat it without the questions. While they run you see one progress line; their full output goes to `bulk-runs/<time>/dry-run.log` and `apply.log`, and the end shows what each org got. Colors are off when `NO_COLOR` is set.
 
 -----
 
@@ -225,10 +225,9 @@ It then runs the dry run, lists every change per org, and applies exactly that l
 
 |Flag|Behavior|
 |---|---|
-|`--dry-run` *(default)*|Read-only. Makes every decision the apply would and writes `planned_changes.csv`, `planned_changes.diff` and `plan.json` ([Dry Run, Plan and Apply](#dry-run-plan-and-apply)), plus the service account expiry audit with `--provision-service-accounts` or `--rotate-expiring-days`.|
+|`--dry-run` *(default)*|Read-only. Makes every decision the apply would and writes `planned_changes.csv` and `planned_changes.diff` ([Dry Run and Apply](#dry-run-and-apply)), plus the service account expiry audit with `--provision-service-accounts` or `--rotate-expiring-days`.|
 |`--apply`|Makes the changes for the action flags given. Asks for `yes` unless `--yes` is set or `--continue` resumes from a matching checkpoint.|
-|`--plan PLAN_JSON`|With `--apply`: make only the changes in a dry run's `plan.json`, on the orgs it lists. Needs the dry run's flags.|
-|*(no options, in a terminal)*|[Guided run](#guided-run): dry run, review, typed confirmation, then `--apply --plan`. Without a terminal (scheduled runs), no options means a read-only dry run.|
+|*(no options, in a terminal)*|[Guided run](#guided-run): dry run, review, typed confirmation, then `--apply`. Without a terminal (scheduled runs), no options means a read-only dry run.|
 
 ### Action Flags
 
@@ -377,7 +376,7 @@ export VERACODE_SA_EMAIL_TEMPLATE="appsec+veracode-{org}@company.com"
 FLAGS="--orgs-file orgs.txt --set-teams-auto --create-teams --set-secrets --provision-service-accounts \
   --sa-username-template sa-gh-{org} --rotate-expiring-days 30"
 python bulk_integrator.py --dry-run $FLAGS --out sa-dry
-python bulk_integrator.py --apply --plan sa-dry/plan.json $FLAGS --out sa-apply
+python bulk_integrator.py --apply $FLAGS --out sa-apply
 ```
 
 The dry run only reads Veracode. `sa-dry/expiring_service_accounts.csv` lists each org whose account isn't `ok` (`expiring`, `expired`, `no_credentials`, `missing`, `other_name`, `drift`), and `planned_changes.csv` lists the orgs whose secrets would be set. For each of those orgs the apply finds or creates the account in the team, generates a new key, tests it (retrying for about a minute while Veracode activates it), and only then writes the two org secrets. With `--rotate-expiring-days 30`, orgs whose key has more than 30 days left and whose secrets exist are skipped.
@@ -388,7 +387,7 @@ The dry run only reads Veracode. `sa-dry/expiring_service_accounts.csv` lists ea
 FLAGS="--orgs-file orgs.txt --set-teams-auto --skip-iac-rbac --set-secrets --provision-service-accounts \
   --sa-username-template sa-gh-{org} --rotate-expiring-days 30 --skip-agent-token"
 python bulk_integrator.py --dry-run $FLAGS --out rotate-dry
-python bulk_integrator.py --apply --plan rotate-dry/plan.json $FLAGS --out rotate-apply
+python bulk_integrator.py --apply $FLAGS --out rotate-apply
 ```
 
 The same run is **3) Rotate** in the [guided run](#guided-run), and weekly in `rotate-keys.yml` ([App](examples/github-app/rotate-keys.yml), [PAT](examples/pat/rotate-keys.yml)). Drop `--rotate-expiring-days 30` to rotate every org's key. Orgs whose scan workflows have no team yet get it added; the dry run lists those files.
@@ -507,7 +506,7 @@ Copy one pair of workflows into `.github/workflows/` of a central platform repo 
 
 ## Execution and Safety
 
-### Dry Run, Plan and Apply
+### Dry Run and Apply
 
 A dry run takes the same flags as the apply it previews and makes the same decisions, but only reads: every write is recorded instead of sent, and any write that would slip through is refused.
 
@@ -515,17 +514,12 @@ A dry run takes the same flags as the apply it previews and makes the same decis
 |---|---|
 |`planned_changes.csv`|One row per change: `organization,step,target,change,how`. `how` says where a file change lands: `commit to main`, `open a PR; Bulk merges it`, `open a PR; left open: <GitHub's reason>`, or `add to open PR <url> (the PR also carries <files>)`. Other steps (`repo`, `app`, `org secrets`, `actions allowlist`, `veracode team`, `team link`, `branch rule`, `repo fix`) say what would be created or changed.|
 |`planned_changes.diff`|Every file change as a unified diff, per org and file.|
-|`plan.json`|What `--apply --plan` may change: per org, the steps and each file's blob sha before and after.|
 
-`--apply --plan DRY_DIR/plan.json` with the dry run's flags then:
-- processes only the orgs the plan lists, and for each org runs repo import, app install, org secrets, Actions allowlist fix, team creation, team link and bypass only where the plan lists them;
-- in a `veracode` repo it created and imported itself (the plan lists the org's `repo` step), also makes the import's follow-up file changes (onboarding `veracode.yml`, teams, IaC step), which the dry run can't show because the repo doesn't exist yet; `plan_check.csv` lists them as `made (new repo)`;
-- writes any other file only if it still has the content the dry run read and the new content is byte for byte what it showed. Anything else is left alone, the org fails (exit `3`), and `plan_check.csv` says why (`the file changed after the dry run`, `the dry run did not list this change`);
-- refuses to start when the flags differ from the dry run's (exit `1`, naming the differing flags).
+Apply with the dry run's flags and `--apply` in place of `--dry-run`. The apply checks each org again and makes what is needed at that moment, so apply soon after reviewing.
 
 A dry run with action flags also warns when a Veracode credential the apply needs isn't set ([Veracode Credentials](#veracode-credentials)), and stops (exit `1`) on App-only flags without GitHub App sign-in, and on `--set-secrets --provision-service-accounts` without a service account email, as the apply would.
 
-`plan_check.csv` lists each planned file change as `made`, `failed: HTTP <status>` or `not made: <reason>`, plus `made (new repo)` for the follow-up changes in a repo the run imported. Not previewed: files rewritten after a `--fix-repos` re-import (the plan says to dry-run again), and what Veracode returns for teams and service accounts that don't exist yet. With Veracode credentials set, the dry run looks up each org's team and team link and lists only missing ones (`would_create`, `would_link`); without credentials, or when the org's workspace or team doesn't exist yet, they are listed as `would_create_if_missing` / `would_link_if_not_linked`.
+Not previewed: the follow-up file changes in a `veracode` repo the apply imports, files rewritten after a `--fix-repos` re-import (dry-run again after it), and what Veracode returns for teams and service accounts that don't exist yet. With Veracode credentials set, the dry run looks up each org's team and team link and lists only missing ones (`would_create`, `would_link`); without credentials, or when the org's workspace or team doesn't exist yet, they are listed as `would_create_if_missing` / `would_link_if_not_linked`.
 
 ### Checkpoints, Workers and Rate Limits
 
@@ -549,7 +543,7 @@ Add `--api-base https://HOST/api/v3 --web-base https://HOST` (or set `GITHUB_API
 
 ### Security
 
-- Default mode is read-only (`--dry-run`), and a dry run refuses any write that reaches the HTTP layer. Changes need `--apply` and a typed `yes` (or `--yes`, or a matching `--continue`); `--plan` limits an apply to the reviewed changes.
+- Default mode is read-only (`--dry-run`), and a dry run refuses any write that reaches the HTTP layer. Changes need `--apply` and a typed `yes` (or `--yes`, or a matching `--continue`).
 - Admin Veracode credentials (`VERACODE_API_ID`/`KEY`) are never stored in GitHub.
 - Service account credentials (from environment variables or `--provision-service-accounts`) are encrypted in memory with each org's Actions public key (libsodium sealed box) and never written to disk or reports.
 - Per-org service accounts are scoped strictly to their org's Veracode team (least privilege) and smoke-tested before they replace GitHub secrets.
@@ -576,8 +570,7 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 |`branch_rules.csv`|Rules on each `veracode` repo's `main`: `pr_merge` (Bulk merges its PR) or `blocked` (what it can't get past), plus `--add-app-bypass` changes and the previous bypass list.|
 |`pr_fallbacks.csv`|Orgs where changes went through Bulk's PR, and why a PR was left open.|
 |`expiring_service_accounts.csv`|Dry-run service account audit: missing, drifted, expired or expiring per-org accounts.|
-|`planned_changes.csv`, `planned_changes.diff`, `plan.json`|Dry run only: every change the apply would make, and the plan for `--apply --plan` ([Dry Run, Plan and Apply](#dry-run-plan-and-apply)).|
-|`plan_check.csv`|`--apply --plan` only: each planned file change and whether it was made.|
+|`planned_changes.csv`, `planned_changes.diff`|Dry run only: every change the apply would make ([Dry Run and Apply](#dry-run-and-apply)).|
 |`checkpoint.json`|Resume state for `--continue`.|
 
 <details>
@@ -607,7 +600,6 @@ Written to `--out` (default `out/`). CSV cells starting with `=`, `+`, `-`, `@`,
 - **Interrupted or failed orgs:** re-run the same command with `--continue` (exit `3` or `130`). Failed orgs are retried, completed ones skipped.
 - **Start later in the list:** `--skip-to ORG`.
 - **What failed:** `run_summary_<ts>.txt` groups failures by kind; `run_problems_<ts>.csv` has one row per org and problem.
-- **A planned change wasn't made** (`plan_check.csv`): dry-run again, review the new diff, and apply that plan.
 - Re-running is safe: finished steps report `already_*` or `kept_existing` and change nothing. The exception is `--set-secrets`, which writes new secrets on every run unless `--rotate-expiring-days` skips healthy orgs.
 
 For issues, include `out/audit_report_<timestamp>.json`, the platform (`GitHub.com`, GHEC or GHES) and the command you ran.
@@ -633,6 +625,4 @@ For issues, include `out/audit_report_<timestamp>.json`, the platform (`GitHub.c
 |IaC step: `Veracode CLI installation failed after 3 attempts`|The runner can't download from `tools.veracode.com`, or its temp folder is full (the step prints `df -h`).|
 |IaC step: `... Version 2.55.0 or later is required`|An older Veracode CLI was installed; check the runner's access to `tools.veracode.com`.|
 |Team can't see IaC results|Confirm the team is assigned to the profile and users belong to the team; check **Container & IaC Analysis**.|
-|`--plan was made with other options`|Run the apply with exactly the dry run's flags (the error lists the differing ones), or dry-run again with the new flags.|
-|`not made: the file changed after the dry run` in `plan_check.csv`|The file changed after the review: dry-run again, review the new diff, apply that plan.|
 |`ModuleNotFoundError: No module named 'bulk_integration'`|Run `bulk_integrator.py` from a clone of the repo; copied on its own it can't find its package.|

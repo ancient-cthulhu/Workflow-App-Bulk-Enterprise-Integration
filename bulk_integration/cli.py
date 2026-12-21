@@ -29,13 +29,10 @@ from .core import (
 )
 from .delivery import (
     _dry_writes,
-    _new_repos,
-    _plan_results,
     _pr_branch_ready,
     _pr_lock,
     _pr_writes,
     pr_fallback_rows,
-    set_plan,
 )
 from .discovery import OrgDiscoveryError, _read_orgs_file, list_orgs, list_orgs_for_app
 from .github import SECRET_VISIBILITIES, check_git_available, get_app_client_id, git_clone_bare
@@ -52,7 +49,7 @@ from .output import (
     run_failure_count,
     write_csv,
 )
-from .plan import _plan_flags, load_plan, plan_check_rows, write_plan_files
+from .plan import write_planned_diff
 from .run import (
     RunContext,
     _Tee,
@@ -227,10 +224,6 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--yes", action="store_true",
                     help="[apply] Do not ask for confirmation. Without it, --apply asks unless "
                          "--continue resumes from a matching checkpoint.")
-    ap.add_argument("--plan", metavar="PLAN_JSON",
-                    help="[apply] Make only the changes a reviewed dry run listed (its plan.json), on the orgs it "
-                         "listed, with the dry run's options. A file that changed after the dry run is left alone "
-                         "and listed in plan_check.csv.")
     ap.add_argument("--workers", type=int, default=1, metavar="N",
                     help="Number of parallel worker threads (default: 1). Recommended: 3-5.")
     args = ap.parse_args(argv)
@@ -246,15 +239,6 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.dry_run and not args.apply:
         args.dry_run = True
-    plan: dict[str, Any] | None = None
-    if args.plan:
-        if not args.apply:
-            print("ERROR: --plan goes with --apply (it applies a reviewed dry run).", file=sys.stderr)
-            sys.exit(1)
-        plan, plan_error = load_plan(args.plan, _plan_flags(args))
-        if plan_error:
-            print(f"ERROR: {plan_error}", file=sys.stderr)
-            sys.exit(1)
 
     if args.fix_repos and args.import_repo:
         print("ERROR: --fix-repos and --import-repo are mutually exclusive in a single run.", file=sys.stderr)
@@ -307,11 +291,8 @@ def main(argv: list[str] | None = None) -> None:
         _DRY_RUN.set()
     else:
         _DRY_RUN.clear()
-    set_plan(plan)
     with _pr_lock:
         _dry_writes.clear()
-        _new_repos.clear()
-        _plan_results.clear()
         _pr_writes.clear()
         _pr_branch_ready.clear()
         pr_fallback_rows.clear()
@@ -346,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
 
     onboarding_yml_content: str | None = None
     onboarding_yml_path: Path | None = None
-    if do_apply_repo or do_fix_repos:
+    if do_apply_repo or do_fix_repos or "import_repo" in dry_flags:
         onboarding_yml_path = Path(__file__).resolve().parent.parent / "veracode.yml"
         if onboarding_yml_path.exists():
             onboarding_yml_content = onboarding_yml_path.read_text(encoding="utf-8")
@@ -699,10 +680,7 @@ def main(argv: list[str] | None = None) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
 
     try:
-        if plan is not None:
-            all_orgs = [o for o, info in plan["orgs"].items() if info.get("steps")]
-            print(f"Orgs from --plan: {len(all_orgs)}")
-        elif app is not None:
+        if app is not None:
             all_orgs = list_orgs_for_app(api_base, app, enterprise if args.enterprise else None, args.orgs_file)
         else:
             all_orgs = list_orgs(api_base, token, enterprise, args.orgs_file)
@@ -872,7 +850,6 @@ def main(argv: list[str] | None = None) -> None:
         do_fix_actions_allowlist=do_fix_actions_allowlist,
         do_add_app_bypass=do_add_app_bypass,
         dry_flags=dry_flags,
-        plan=plan,
         app_numeric_id=app_numeric_id,
         bulk_app_slug=bulk_app_slug,
         bulk_author=bulk_author,
@@ -1003,10 +980,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         _write_or_merge_csv(outdir / "planned_changes.csv", ["organization", "step", "target", "change", "how"],
                             ctx.plan_rows)
-        write_plan_files(outdir, args, ctx.plan_rows, run_timestamp, resumed_completed)
-    plan_check: list[list[str]] = plan_check_rows(plan) if plan is not None else []
-    if plan is not None:
-        _write_or_merge_csv(outdir / "plan_check.csv", ["organization", "file", "result"], plan_check)
+        write_planned_diff(outdir, ctx.plan_rows)
     if do_audit_sa or ctx.expiring_sa_rows:
         _write_or_merge_csv(
             outdir / "expiring_service_accounts.csv",
@@ -1080,10 +1054,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         print(f"Planned changes : {len({r[0] for r in ctx.plan_rows})} org(s) would change with --apply "
               f"(see planned_changes.csv, planned_changes.diff)")
-    if plan is not None:
-        made = sum(1 for r in plan_check if r[2].startswith("made"))
-        print(f"Plan check      : {made} of {len(plan_check)} planned file change(s) made"
-              + (f"; {len(plan_check) - made} not made (see plan_check.csv)" if made < len(plan_check) else ""))
 
     if do_create_teams:
         pt_total = st.teams_created_on_platform + st.teams_already_exist_on_platform + st.teams_create_failed_on_platform
@@ -1166,9 +1136,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         print(" - planned_changes.csv (every change --apply would make with these flags, and how it would land)")
         print(" - planned_changes.diff (each file change, line by line)")
-        print(" - plan.json (pass it to --apply --plan to make exactly these changes)")
-    if plan is not None:
-        print(" - plan_check.csv (each planned file change and whether it was made)")
     if do_audit_sa or ctx.expiring_sa_rows:
         print(" - expiring_service_accounts.csv")
 
@@ -1582,8 +1549,8 @@ def _guided_credential_stops(argv: list[str]) -> list[str]:
 
 
 def guided() -> None:
-    """`python bulk_integrator.py` in a terminal with no options: choose orgs and changes, review the dry run, then make
-    exactly the changes it listed (--apply --plan)."""
+    """`python bulk_integrator.py` in a terminal with no options: choose orgs and changes, review the dry run, then
+    apply to the orgs it listed."""
     _ui_setup()
     print(f"{_c('Veracode Bulk Integration', '1')}{_c(' - guided run', '2')}")
     if os.environ.get("GITHUB_APP_ID"):
@@ -1597,10 +1564,11 @@ def guided() -> None:
     print(_c("Nothing changes until you have reviewed the dry run and typed the number of orgs.", "2"))
     run_dir = Path("bulk-runs") / datetime.now().strftime("%Y%m%d_%H%M%S")
     task = _guided_task()
-    argv = _guided_orgs(run_dir, task) + _guided_changes(task)
+    scope, changes = _guided_orgs(run_dir, task), _guided_changes(task)
     workers = _ask("  Orgs to work on at once (1-10)", "4")
     if workers.isdigit() and 1 < int(workers) <= 10:
-        argv += ["--workers", workers]
+        changes += ["--workers", workers]
+    argv = scope + changes
     stops = _guided_credential_stops(argv)
     if stops:
         print(f"{_LF}{_c('Before this can run:', '31', '1')}")
@@ -1610,13 +1578,15 @@ def guided() -> None:
         sys.exit(1)
     dry, applied = run_dir / "dry-run", run_dir / "apply"
     code = _run_main(["--dry-run", *argv, "--out", str(dry)], run_dir / "dry-run.log", "Dry run (reads only)")
-    if not (dry / "plan.json").exists():
+    if not (dry / "planned_changes.csv").exists():
         tail = (run_dir / "dry-run.log").read_text(encoding="utf-8").splitlines()[-15:]
         print(_LF.join(f"  {_c(line, '2')}" for line in tail))
-        print(_c(f"The dry run stopped before it made a plan (exit code {code}); see {run_dir / 'dry-run.log'}.", "31"))
+        print(_c(f"The dry run stopped before it finished (exit code {code}); see {run_dir / 'dry-run.log'}.", "31"))
         sys.exit(code or 1)
-    plan = json.loads((dry / "plan.json").read_text(encoding="utf-8"))
-    orgs = sorted(o for o, info in plan["orgs"].items() if info.get("steps"))
+    by_org: dict[str, list[list[str]]] = {}
+    for row in _read_rows(dry / "planned_changes.csv"):
+        by_org.setdefault(row[0], []).append(row)
+    orgs = sorted(by_org)
     entries = _report_entries(dry)
     skipped = [e.get("org") for e in entries if (e.get("new_orgs_only") or {}).get("action") == "skipped"]
     failed = _failed_rows(dry)
@@ -1629,9 +1599,6 @@ def guided() -> None:
     if not orgs:
         print("Nothing to change. Every org already matches.")
         sys.exit(code)
-    by_org: dict[str, list[list[str]]] = {}
-    for row in _read_rows(dry / "planned_changes.csv"):
-        by_org.setdefault(row[0], []).append(row)
     for org in orgs[:25]:
         print(f"{_LF}  {_c(org, '1')}")
         rows = sorted(by_org.get(org, []), key=lambda r: r[1] == "file")
@@ -1655,16 +1622,16 @@ def guided() -> None:
         print(diff_path.read_text(encoding="utf-8"))
     else:
         print(f"  {_c('Line by line:', '2')} {diff_path}")
-    later = (f"python {Path(sys.argv[0]).name} --apply --plan {_shown([str(dry / 'plan.json')])} {_shown(argv)} "
-             f"--out {_shown([str(applied)])}")
-    answer = _ask(f"{_LF}Type {len(orgs)} to make exactly these changes in {len(orgs)} org(s), or press Enter to stop")
+    reviewed = run_dir / "orgs-to-change.txt"
+    reviewed.write_text(_LF.join(orgs) + _LF, encoding="utf-8")
+    argv = [*(["--new-orgs-only"] if "--new-orgs-only" in scope else []), "--orgs-file", str(reviewed), *changes,
+            "--out", str(applied)]
+    answer = _ask(f"{_LF}Type {len(orgs)} to make these changes in {len(orgs)} org(s), or press Enter to stop")
     if answer != str(len(orgs)):
-        print(f"Stopped; nothing was changed. To apply this plan later:{_LF}  {later}")
+        print(f"Stopped; nothing was changed. To apply later:{_LF}"
+              f"  python {Path(sys.argv[0]).name} --apply {_shown(argv)}")
         sys.exit(0)
-    code = _run_main(["--apply", "--yes", "--plan", str(dry / "plan.json"), *argv, "--out", str(applied)],
-                     run_dir / "apply.log", "Apply")
-    rows = _read_rows(applied / "plan_check.csv")
-    missed = [r for r in rows if not r[2].startswith("made")]
+    code = _run_main(["--apply", "--yes", *argv], run_dir / "apply.log", "Apply")
     problems: dict[str, list[str]] = {}
     for org, _kind, where, detail, *_rest in _failed_rows(applied):
         problems.setdefault(org, []).append(f"{where}: {detail}")
@@ -1679,12 +1646,8 @@ def guided() -> None:
             print(f"  {_c(_UI['tick'], '32')} {org}" + (f"   {_c(got[org], '2')}" if got.get(org) else ""))
     if len(orgs) > 25:
         print(f"  ... {len(orgs) - 25} more in {applied}")
-    if rows:
-        print(f"  File changes: {len(rows) - len(missed)} of {len(rows)} made")
-    for org, path, result in missed[:25]:
-        print(f"    {_c('!', '33')} {org}: {path}: {result}")
-    if missed or problems:
-        print(f"  Run the guided run again to review what is left ({applied / 'plan_check.csv'}).")
+    if problems:
+        print("  Run the guided run again to review what is left.")
     print(f"  {_c('Reports:', '2')} {applied}")
     sys.exit(code)
 
