@@ -11,11 +11,11 @@
 |`github.py`|Git, repos, default branch, secrets, app installations, Actions allowlist|
 |`discovery.py`|Org discovery: PAT, App installations, enterprise (GraphQL or Enterprise Apps API), `--orgs-file`|
 |`veracode.py`|Veracode Identity (teams, users, API keys) and SCA (workspaces, agent tokens, links)|
-|`delivery.py`|Writing files to the `veracode` repo: direct commit or Bulk's PR, branch rules, merge, bypass, `--plan` check|
+|`delivery.py`|Writing files to the `veracode` repo: direct commit or Bulk's PR, branch rules, merge, bypass|
 |`workflows.py`|Teams in the scan workflows and the IaC/Secrets CLI step|
 |`veracode_yml.py`|`veracode.yml` updates that keep each org's own settings|
 |`repair.py`|Repo import and `--fix-repos`|
 |`validation.py`|Startup credential checks|
-|`plan.py`|`planned_changes.csv`, `planned_changes.diff`, `plan.json`, `plan_check.csv`|
+|`plan.py`|`planned_changes.csv`, `planned_changes.diff`|
 |`run.py`|Run context, checkpoint, teams map, the per-org pipeline|
 |`cli.py`|Options, `main`, guided run, summary and reports|

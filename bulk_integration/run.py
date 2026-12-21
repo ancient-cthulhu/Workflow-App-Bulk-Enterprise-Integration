@@ -44,7 +44,7 @@ from .github import (
     set_veracode_secrets,
 )
 from .output import OrgBuffer, RunStats, _csv_safe, append_report_entry, write_csv
-from .plan import plan_rows, plan_scoped_ctx
+from .plan import plan_rows
 from .repair import check_repo_health, ensure_veracode_repo_imported
 from .veracode import (
     _DEFAULT_SA_AUDIT_WARN_DAYS,
@@ -107,7 +107,6 @@ class RunContext:
     do_add_app_bypass: bool = False
     dry_flags: frozenset[str] = frozenset()
     plan_rows: list[list[str]] = field(default_factory=list)
-    plan: dict[str, Any] | None = None
     app_numeric_id: int | None = None
     bulk_app_slug: str | None = None
     bulk_author: str | None = None
@@ -482,8 +481,6 @@ def process_org(
     if buf is None:
         buf = OrgBuffer(org, org_idx, ctx.total_orgs, flush_on_add=True)
     wlog = (lambda m: buf.add(m.replace("] ", "] [dry run] ", 1))) if ctx.dry_run else buf.add
-    if ctx.plan is not None:
-        ctx = plan_scoped_ctx(ctx, org)
 
     progress_pct = (org_idx / ctx.total_orgs) * 100 if ctx.total_orgs else 100.0
     if buf.flush_on_add:
@@ -701,7 +698,8 @@ def process_org(
                 auto_import=ctx.do_apply_repo,
                 web_base=ctx.web_base,
                 cached_clone_dir=cached_clone_dir,
-                log=buf.add,
+                log=wlog,
+                preview="import_repo" in ctx.dry_flags,
             )
             repo_confirmed_present = repo_details.pop("_repo_confirmed_present", False)
             entry["veracode_repo"] = {"present": repo_ok, **repo_details}

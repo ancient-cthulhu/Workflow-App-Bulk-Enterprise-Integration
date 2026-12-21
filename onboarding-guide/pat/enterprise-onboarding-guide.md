@@ -91,10 +91,10 @@ FLAGS="--enterprise YOUR-ENTERPRISE --import-repo --fix-actions-allowlist \
   --set-teams-auto --create-teams --link-teams-to-workspaces \
   --set-secrets --provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30"
 python bulk_integrator.py --dry-run --orgs-file pilot.txt $FLAGS --out pilot-dry
-python bulk_integrator.py --apply --plan pilot-dry/plan.json --orgs-file pilot.txt $FLAGS --out pilot-apply
+python bulk_integrator.py --apply --orgs-file pilot.txt $FLAGS --out pilot-apply
 ```
 
-Read `pilot-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`) before the apply; it makes exactly those changes. The guided run does the same: `python bulk_integrator.py`, **1) Onboard orgs**, then type the pilot org.
+Read `pilot-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`) before the apply. The guided run does the same: `python bulk_integrator.py`, **1) Onboard orgs**, then type the pilot org.
 
 Then finish and verify the pilot org:
 1. Open the pilot org's URL in `pilot-apply/manual_install_links.csv` as an org owner and install **`veracode-workflow-app`** on **All repositories** (GitHub PATs cannot install third-party apps).
@@ -119,7 +119,7 @@ Once the pilot scan succeeds, run the same two commands against your reviewed `r
 
 ```bash
 python bulk_integrator.py --dry-run --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-dry
-python bulk_integrator.py --apply --plan rollout-dry/plan.json --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-apply
+python bulk_integrator.py --apply --orgs-file rollout-orgs.txt $FLAGS --workers 5 --out rollout-apply
 ```
 
 ### What Each Flag Guarantees

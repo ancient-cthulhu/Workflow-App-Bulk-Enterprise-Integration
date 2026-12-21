@@ -93,9 +93,9 @@ Add `--team-prefix "gh-"` if your Veracode teams use a prefix (`gh-acme-payments
 
 ## Step 2: Onboarding Run
 
-**Easiest:** run `python bulk_integrator.py`, choose **1) Onboard orgs**, pick `orgs.txt`, and press Enter through the defaults ([Guided Run](../../README.md#guided-run)). It shows every change from the dry run and makes exactly those after you type the number of orgs.
+**Easiest:** run `python bulk_integrator.py`, choose **1) Onboard orgs**, pick `orgs.txt`, and press Enter through the defaults ([Guided Run](../../README.md#guided-run)). It shows every change from the dry run and applies after you type the number of orgs.
 
-**The same as commands:** dry-run, read `onboard-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`), then apply exactly that plan:
+**The same as commands:** dry-run, read `onboard-dry/planned_changes.csv` (file changes line by line in `planned_changes.diff`), then apply with the same flags:
 
 ```bash
 FLAGS="--orgs-file orgs.txt --import-repo --fix-actions-allowlist \
@@ -103,7 +103,7 @@ FLAGS="--orgs-file orgs.txt --import-repo --fix-actions-allowlist \
   --set-secrets --provision-service-accounts --sa-username-template sa-gh-{org} --rotate-expiring-days 30 \
   --workers 3"
 python bulk_integrator.py --dry-run $FLAGS --out onboard-dry
-python bulk_integrator.py --apply --plan onboard-dry/plan.json $FLAGS --out onboard-apply
+python bulk_integrator.py --apply $FLAGS --out onboard-apply
 ```
 
 - **Service accounts:** `VERACODE_SA_EMAIL_TEMPLATE` from Step 0 is required, and keep `--sa-username-template` the same on every later run ([Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)).
@@ -115,7 +115,7 @@ python bulk_integrator.py --apply --plan onboard-dry/plan.json $FLAGS --out onbo
 
 |Flag|What it does|What goes wrong without it|
 |---|---|---|
-|`--dry-run`, then `--apply --plan`, with `--orgs-file orgs.txt`|The dry run lists every change; the apply makes exactly those, only on your org list|Without `--plan` the apply decides again when it runs; without `--orgs-file` it hits every visible org|
+|`--dry-run`, then `--apply`, with `--orgs-file orgs.txt`|The dry run lists every change before anything is written, only on your org list|Without `--orgs-file` it hits every visible org|
 |`--import-repo`|Creates private `veracode` repo, imports workflows, sets `main`, adds `veracode.yml`|No workflows exist; nothing scans|
 |`--fix-actions-allowlist`|Merges Veracode patterns into `selected` policies & enables `veracode` repo|Workflows blocked on orgs with `selected` Actions policies|
 |`--set-teams-*`|Adds `teams:` to Static workflows and enables CLI RBAC on IaC/Secrets|Scan results unassigned; IaC/Secrets hidden from devs|

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
-import json
 import re
 import threading
 import time
@@ -34,29 +32,7 @@ _pr_branch_ready: set[str] = set()  # org/repo branches prepared this run (never
 _pr_writes: dict[str, dict[str, str]] = {}  # org/repo -> {path: blob sha committed to PR_BRANCH this run}
 
 
-_dry_writes: dict[str, dict[str, dict[str, str]]] = {}  # org/repo -> {path: {message, before, after, diff}}
-
-
-_plan: dict[str, Any] | None = None  # --plan: the reviewed dry run; file writes must match it exactly
-
-
-_plan_results: list[list[str]] = []  # [org, file, result] in a --plan run
-
-
-_new_repos: set[str] = set()  # orgs whose veracode repo this run created and imported
-
-
-def mark_new_repo(org: str) -> None:
-    with _pr_lock:
-        _new_repos.add(org)
-
-
-PLAN_VERSION = 1
-
-
-def set_plan(plan: dict[str, Any] | None) -> None:
-    global _plan
-    _plan = plan
+_dry_writes: dict[str, dict[str, dict[str, str]]] = {}  # org/repo -> {path: {message, diff}}
 
 
 pr_fallback_rows: list[list[str]] = []  # [org, repo, file, pr_url_or_note]
@@ -70,23 +46,13 @@ def _pr_required(r: requests.Response) -> bool:
     return any(k in text for k in ("pull request", "protected branch", "repository rule", "rule violation"))
 
 
-def _blob_sha(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d" % len(data) + bytes(1) + data, usedforsecurity=False).hexdigest()
-
-
-def _payload_shas(payload: dict[str, Any]) -> tuple[str, str]:
-    """(blob sha the write replaces, blob sha it writes) for a contents API PUT."""
-    return str(payload.get("sha") or ""), _blob_sha(b64decode(payload.get("content") or ""))
-
-
 def _diff_lines(text: str) -> list[str]:
     return [line if line.endswith(_LF) else line + _LF for line in text.splitlines(keepends=True)]
 
 
 def _record_dry_write(m: re.Match[str], url: str, token: str, payload: dict[str, Any]) -> None:
-    before, after = _payload_shas(payload)
     old = ""
-    if before:
+    if payload.get("sha"):
         cur = request("GET", url, token, params={"ref": payload.get("branch") or "main"})
         if cur.status_code == 200:
             old = b64decode((cur.json() or {}).get("content") or "").decode("utf-8", "replace")
@@ -94,54 +60,18 @@ def _record_dry_write(m: re.Match[str], url: str, token: str, payload: dict[str,
     diff = "".join(difflib.unified_diff(_diff_lines(old), _diff_lines(new), f"a/{m['path']}", f"b/{m['path']}"))
     with _pr_lock:
         _dry_writes.setdefault(f"{m['org']}/{m['repo']}", {})[m["path"]] = {
-            "message": str(payload.get("message") or ""), "before": before, "after": after, "diff": diff}
-
-
-def _refused_response(reason: str) -> requests.Response:
-    r = requests.Response()
-    r.status_code = 412
-    r._content = json.dumps({"message": f"--plan: {reason}"}).encode()
-    r.encoding = "utf-8"
-    return r
+            "message": str(payload.get("message") or ""), "diff": diff}
 
 
 def put_contents(url: str, token: str, payload: dict[str, Any],
                  log: Callable[[str], None] = tprint) -> requests.Response:
-    """PUT a file on main (or Bulk's PR when main requires one). A dry run records the change and sends
-    nothing; with --plan only a change the reviewed dry run listed, byte for byte, is sent."""
+    """PUT a file on main (or Bulk's PR when main requires one). A dry run records the change and sends nothing."""
     m = _CONTENTS_URL_RE.match(url)
     if _DRY_RUN.is_set():
         if m:
             _record_dry_write(m, url, token, payload)
         return _dry_response()
-    if _plan is None or not m:
-        return _put_contents_live(url, token, payload, log)
-    org, path = m["org"], m["path"]
-    before, after = _payload_shas(payload)
-    planned = None
-    if m["repo"] == INTEGRATION_REPO_NAME:
-        planned = ((_plan["orgs"].get(org) or {}).get("files") or {}).get(path)
-    if planned is None and org in _new_repos and "repo" in ((_plan["orgs"].get(org) or {}).get("steps") or []):
-        r = _put_contents_live(url, token, payload, log)
-        with _pr_lock:
-            _plan_results.append([org, path, "made (new repo)" if r.status_code in (200, 201)
-                                  else f"failed: HTTP {r.status_code}"])
-        return r
-    if planned is None:
-        reason = "the dry run did not list this change"
-    elif planned.get("before") != before:
-        reason = "the file changed after the dry run"
-    elif planned.get("after") != after:
-        reason = "the new content is not what the dry run showed"
-    else:
-        r = _put_contents_live(url, token, payload, log)
-        with _pr_lock:
-            _plan_results.append([org, path, "made" if r.status_code in (200, 201) else f"failed: HTTP {r.status_code}"])
-        return r
-    with _pr_lock:
-        _plan_results.append([org, path, f"not made: {reason}"])
-    log(f"  [{org}] {path}: not changed, {reason}; run the dry run again to review it")
-    return _refused_response(reason)
+    return _put_contents_live(url, token, payload, log)
 
 
 def _put_contents_live(url: str, token: str, payload: dict[str, Any],

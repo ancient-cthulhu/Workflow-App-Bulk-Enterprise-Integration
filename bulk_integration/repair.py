@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .core import INTEGRATION_REPO_NAME, INTEGRATION_SOURCE_URL, tprint
-from .delivery import mark_new_repo
 from .github import (
     check_and_fix_default_branch,
     check_git_available,
@@ -201,6 +200,7 @@ def ensure_veracode_repo_imported(
     web_base: str = "https://github.com",
     cached_clone_dir: str | None = None,
     log: Callable[[str], None] = tprint,
+    preview: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     details: dict[str, Any] = {"repo": INTEGRATION_REPO_NAME}
     exists = repo_exists(api_base, org, INTEGRATION_REPO_NAME, token)
@@ -208,9 +208,13 @@ def ensure_veracode_repo_imported(
 
     def _run_post_import_steps() -> None:
         # Ensure default branch is 'main' before any content operations
-        db_ok, db_action = set_default_branch(api_base, org, INTEGRATION_REPO_NAME, token, "main", log)
+        if preview:
+            db_ok, db_action = check_and_fix_default_branch(api_base, org, INTEGRATION_REPO_NAME, token,
+                                                            dry_run=True, log=log)
+        else:
+            db_ok, db_action = set_default_branch(api_base, org, INTEGRATION_REPO_NAME, token, "main", log)
         details["default_branch_action"] = db_action
-        if not db_ok and db_action != "already_main":
+        if not db_ok and db_action != "already_main" and not preview:
             log(f"  [{org}] Warning: could not set default branch to main ({db_action})")
 
         default_yml_url = f"{api_base}/repos/{org}/{INTEGRATION_REPO_NAME}/contents/default-veracode.yml"
@@ -232,6 +236,8 @@ def ensure_veracode_repo_imported(
             _run_post_import_steps()
             if details.get("veracode_yml_injected") not in (None, "already_current"):
                 details["status"] = "repo_exists_post_import_incomplete"
+        elif preview:
+            _run_post_import_steps()
         return True, details
 
     if is_empty:
@@ -261,7 +267,6 @@ def ensure_veracode_repo_imported(
                     details["status"] = "repo_created_and_imported"
                     details["import_method"] = "git_cli_auto"
                     details["_repo_confirmed_present"] = True
-                    mark_new_repo(org)
                     _run_post_import_steps()
                     return True, details
                 log(f"  [{org}] Warning: main branch not visible after 15 minutes - "
