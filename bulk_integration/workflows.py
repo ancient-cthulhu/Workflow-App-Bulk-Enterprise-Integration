@@ -454,9 +454,12 @@ _IAC_RBAC_STEP_BLOCK = r"""      # veracode-iac-rbac (managed by Workflow-App-Bu
             CLI="$(native_path "${APPDATA:-}")/veracode/veracode.exe"
           else
             CLI_DIR="$BASE_DIR/veracode-cli"
-            # The installer unpacks into $TMPDIR and never deletes it; keep it out of /tmp on self-hosted runners.
+            # The installer unpacks into $TMPDIR and never deletes it; keep it out of /tmp on self-hosted runners
+            # and remove what earlier runs left there more than an hour ago.
             CLI_TMP="$BASE_DIR/veracode-cli-tmp"
             CLI="$CLI_DIR/veracode"
+            find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'veracode-cli.??????' -user "$(id -u)" -mmin +60 \
+              -exec rm -rf {} \; -exec echo "Removed leftover Veracode CLI installer files:" {} \; 2>/dev/null
           fi
           install_cli() {
             if [ "${RUNNER_OS:-}" = "Windows" ]; then
@@ -674,6 +677,7 @@ _IAC_RBAC_PREVIOUS_BLOCKS = {
     "9d5712083150f425f5f235690a34bcdb2b1d957beffff6c9c756472d995265a7": 210,
     "ab4054625c868db025407cfadb1a2af0da12b19aae2f9f3b06a90b1ad963d2fd": 194,
     "ab78c301697499b14573851a5c1eb7b0ff22b1e0c85d64e0af9feb893e52047c": 212,
+    "b208be2e5aa403cb5d9590ec6af3a812a655243ba8f683602d0650a3ed84096a": 320,
     "ed23a27cb04ae103bfca7fc3ebe18943799dc9410d4138795bddc571175cdbad": 274,
 }
 
