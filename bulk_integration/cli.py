@@ -160,9 +160,18 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--sa-roles", default=",".join(_DEFAULT_SA_ROLES), metavar="ROLES",
                     help=f"Comma-separated Veracode Identity API role_name values for provisioned "
                          f"service accounts (default: {','.join(_DEFAULT_SA_ROLES)}).")
-    ap.add_argument("--skip-agent-token", action="store_true",
-                    help="[apply] With --set-secrets, write only VERACODE_API_ID and VERACODE_API_KEY "
-                         "and skip SCA workspace lookup and VERACODE_AGENT_TOKEN rotation.")
+    token_scope_group = ap.add_mutually_exclusive_group()
+    token_scope_group.add_argument(
+        "--skip-agent-token", action="store_true",
+        help="[apply] With --set-secrets, write only VERACODE_API_ID and VERACODE_API_KEY "
+             "and skip SCA workspace lookup and VERACODE_AGENT_TOKEN rotation.",
+    )
+    token_scope_group.add_argument(
+        "--agent-token-only", action="store_true",
+        help="[apply] Rotate only VERACODE_AGENT_TOKEN using human VERACODE_API_ID and "
+             "VERACODE_API_KEY (leaves service accounts, VERACODE_API_ID and VERACODE_API_KEY "
+             "untouched). Implies --set-secrets.",
+    )
     ap.add_argument("--rotate-expiring-days", type=int, default=None, metavar="DAYS",
                     help="With --provision-service-accounts, only rotate credentials that are missing, "
                          "expired, or expiring within DAYS days (skips fresh accounts). In --dry-run, "
@@ -248,6 +257,16 @@ def main(argv: list[str] | None = None) -> None:
         print("ERROR: --new-orgs-only needs --import-repo (a new org gets the veracode repo first).", file=sys.stderr)
         sys.exit(1)
 
+    if args.agent_token_only:
+        if args.provision_service_accounts:
+            print("ERROR: --agent-token-only cannot be combined with --provision-service-accounts "
+                  "(it leaves service accounts and VERACODE_API_ID/VERACODE_API_KEY untouched).", file=sys.stderr)
+            sys.exit(1)
+        if args.rotate_expiring_days is not None:
+            print("ERROR: --agent-token-only cannot be combined with --rotate-expiring-days.", file=sys.stderr)
+            sys.exit(1)
+        args.set_secrets = True
+
     if args.apply and args.set_secrets:
         try:
             import nacl  # noqa: F401
@@ -275,6 +294,7 @@ def main(argv: list[str] | None = None) -> None:
     do_set_secrets = bool(args.apply and args.set_secrets)
     do_provision_sa = bool(args.apply and args.provision_service_accounts)
     do_skip_agent_token = bool(args.apply and args.skip_agent_token)
+    do_agent_token_only = bool(args.apply and args.agent_token_only)
     rotate_expiring_days: int | None = args.rotate_expiring_days
     do_audit_sa = bool(args.dry_run and (args.provision_service_accounts or rotate_expiring_days is not None))
     do_set_teams = bool(args.set_teams_auto or args.set_teams_file or args.set_teams_hybrid)
@@ -284,7 +304,7 @@ def main(argv: list[str] | None = None) -> None:
     do_fix_repos = bool(args.fix_repos)
     dry_flags = frozenset() if args.apply else frozenset(name for name in (
         "import_repo", "install_app", "fix_actions_allowlist", "set_secrets", "provision_service_accounts",
-        "skip_agent_token", "create_teams", "link_teams_to_workspaces") if getattr(args, name, False))
+        "skip_agent_token", "agent_token_only", "create_teams", "link_teams_to_workspaces") if getattr(args, name, False))
     if not do_set_teams:
         dry_flags -= {"create_teams", "link_teams_to_workspaces"}
     if args.dry_run:
@@ -413,7 +433,7 @@ def main(argv: list[str] | None = None) -> None:
         print("ERROR: set both VERACODE_ADMIN_API_ID and VERACODE_ADMIN_API_KEY, or neither.", file=sys.stderr)
         sys.exit(1)
     need_veracode_admin = need_veracode_sca or (need_veracode_identity and not admin_api_id)
-    need_veracode_sa_env = do_set_secrets and not do_provision_sa
+    need_veracode_sa_env = do_set_secrets and not do_provision_sa and not do_agent_token_only
     veracode_api_id = env("VERACODE_API_ID") if need_veracode_admin else None
     veracode_api_key = env("VERACODE_API_KEY") if need_veracode_admin else None
     veracode_sa_api_id = env("VERACODE_SA_API_ID") if need_veracode_sa_env else None
@@ -518,6 +538,8 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"    Rotate threshold    : <= {rotate_expiring_days} day(s) remaining (skip fresh)")
         if do_set_secrets and do_skip_agent_token:
             print("    SCA agent token     : SKIPPED (--skip-agent-token)")
+        elif do_set_secrets and do_agent_token_only:
+            print("    Secrets scope       : VERACODE_AGENT_TOKEN only (--agent-token-only; API ID/KEY untouched)")
     elif do_fix_repos:
         print("  Fix existing repos    : DRY-RUN (audit only, no changes)")
         print("    - Check default branch (report only)")
@@ -576,6 +598,7 @@ def main(argv: list[str] | None = None) -> None:
             enterprise_discovery=bool(args.enterprise),
             adds_app_bypass=do_add_app_bypass,
         ),
+        agent_token_only=do_agent_token_only,
     )
     if not validation_ok:
         print("\n[ERROR] Credential validation failed:", file=sys.stderr)
@@ -716,6 +739,7 @@ def main(argv: list[str] | None = None) -> None:
         ("set-secrets", do_set_secrets), ("provision-service-accounts", do_provision_sa),
         ("audit-service-accounts", do_audit_sa),
         ("skip-agent-token", do_set_secrets and do_skip_agent_token),
+        ("agent-token-only", do_set_secrets and do_agent_token_only),
         ("rotate-expiring-days=" + str(rotate_expiring_days), rotate_expiring_days is not None),
         ("sa-username=" + sa_username_template, do_provision_sa or do_audit_sa),
         ("sa-email=" + (sa_email_template or ""), do_provision_sa),
@@ -800,6 +824,8 @@ def main(argv: list[str] | None = None) -> None:
                 )
             if do_skip_agent_token:
                 print("  - Set/overwrite VERACODE_API_ID and VERACODE_API_KEY org secrets (skipping VERACODE_AGENT_TOKEN)")
+            elif do_agent_token_only:
+                print("  - Rotate/overwrite VERACODE_AGENT_TOKEN org secret only (service accounts and VERACODE_API_ID/KEY untouched)")
             else:
                 print("  - Set/overwrite Veracode org secrets (VERACODE_API_ID, VERACODE_API_KEY, VERACODE_AGENT_TOKEN)")
         print("\nType 'yes' to continue (anything else will cancel): ", end="")
@@ -860,6 +886,7 @@ def main(argv: list[str] | None = None) -> None:
         do_provision_sa=do_provision_sa,
         do_audit_sa=do_audit_sa,
         do_skip_agent_token=do_skip_agent_token,
+        do_agent_token_only=do_agent_token_only,
         rotate_expiring_days=rotate_expiring_days,
         sa_email_template=sa_email_template,
         sa_username_template=sa_username_template,
@@ -1174,10 +1201,10 @@ def apply_startup_stops(args: argparse.Namespace, teams_on: bool) -> list[str]:
     stops = []
     if (sca or (identity and not admin_pair)) and not (env("VERACODE_API_ID") and env("VERACODE_API_KEY")):
         stops.append("Veracode API operations require VERACODE_API_ID and VERACODE_API_KEY env vars.")
-    if args.set_secrets and not args.provision_service_accounts and not (
+    if args.set_secrets and not args.provision_service_accounts and not getattr(args, "agent_token_only", False) and not (
             env("VERACODE_SA_API_ID") and env("VERACODE_SA_API_KEY")):
         stops.append("--set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY env vars "
-                     "(or pass --provision-service-accounts to generate per-org accounts).")
+                     "(or pass --provision-service-accounts, or --agent-token-only).")
     return stops
 
 
@@ -1336,8 +1363,12 @@ def _outcome(entry: dict[str, Any]) -> str:
         got.append("service account created")
     elif sa.get("credentials_generated"):
         got.append("new service account key")
-    if (entry.get("secrets") or {}).get("status") == "set":
-        got.append("secrets set")
+    sec = entry.get("secrets") or {}
+    if sec.get("status") == "set":
+        if list(sec.get("results") or {}) == ["VERACODE_AGENT_TOKEN"]:
+            got.append("agent token rotated")
+        else:
+            got.append("secrets set")
     if str((entry.get("actions_allowlist") or {}).get("fix_action", "")).startswith("added"):
         got.append("allowlist fixed")
     if (entry.get("veracode_team_workspace_link") or {}).get("action") == "linked":
@@ -1425,7 +1456,7 @@ def _guided_task() -> str:
 def _guided_items(task: str, app: bool) -> list[list[Any]]:
     if task == "rotate":
         return [["rotate", "Rotate each org's service account key if it is missing, expired or expires soon", True],
-                ["agent", "Also replace the SCA agent token (VERACODE_AGENT_TOKEN)", False]]
+                ["agent", "Replace each org's SCA agent token (VERACODE_AGENT_TOKEN)", False]]
     on = task in ("onboard", "fix")
     items: list[list[Any]] = [["repo", "Create and import the veracode repo where it is missing", on]]
     if app:
@@ -1482,8 +1513,10 @@ def _ask_valid(prompt: str, default: str, problem: Any) -> str:
 
 def _guided_settings(task: str, on: set[str]) -> list[str]:
     rotate = task == "rotate"
-    if rotate and "rotate" not in on:
+    if rotate and not (on & {"rotate", "agent"}):
         return []
+    if rotate and "rotate" not in on:
+        return ["--set-secrets", "--agent-token-only"]
     _step(4, "Settings", "Enter keeps the value in brackets")
     argv: list[str] = []
     if "install" in on:
@@ -1502,13 +1535,19 @@ def _guided_settings(task: str, on: set[str]) -> list[str]:
         argv.append("--skip-iac-rbac")
     argv += [flag for key in ("create_teams", "link") if key in on for flag in _GUIDED_FLAGS[key]]
     per_org = rotate
+    agent_only = False
     if "secrets" in on:
         print("  Org secrets")
         print(f"    {_c('1', '36')}  a service account per org, created and rotated by Bulk   {_c('recommended', '2')}")
         print(f"    {_c('2', '36')}  one shared service account from VERACODE_SA_API_ID / VERACODE_SA_API_KEY")
-        per_org = _ask("  Choose", "1") != "2"
+        print(f"    {_c('3', '36')}  only the SCA agent token (leave service accounts and VERACODE_API_ID/KEY untouched)")
+        sec_choice = _ask("  Choose", "1")
+        per_org = sec_choice not in ("2", "3")
+        agent_only = sec_choice == "3"
     if rotate or "secrets" in on:
         argv.append("--set-secrets")
+    if agent_only:
+        argv.append("--agent-token-only")
     if per_org:
         email_default = env("VERACODE_SA_EMAIL_TEMPLATE") or ""
         email = _ask_valid("  Service account email (one address, or with {org})" +
@@ -1544,7 +1583,10 @@ def _guided_changes(task: str) -> list[str]:
 
 def _guided_credential_stops(argv: list[str]) -> list[str]:
     flags = argparse.Namespace(**{name: f"--{name.replace('_', '-')}" in argv for name in (
-        "create_teams", "provision_service_accounts", "set_secrets", "skip_agent_token", "link_teams_to_workspaces")})
+        "create_teams", "provision_service_accounts", "set_secrets", "skip_agent_token",
+        "agent_token_only", "link_teams_to_workspaces")})
+    if flags.agent_token_only:
+        flags.set_secrets = True
     return apply_startup_stops(flags, any(a.startswith("--set-teams") for a in argv))
 
 
