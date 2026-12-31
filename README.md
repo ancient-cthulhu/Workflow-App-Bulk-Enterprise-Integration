@@ -98,6 +98,7 @@ If orgs enforce SAML SSO, authorize the token for each one (`Settings > Develope
 |`--create-teams`|Required (Administrator or Admin API)|-|
 |`--set-secrets` *(shared account)*|Required (unless `--skip-agent-token`)|Required|
 |`--set-secrets --provision-service-accounts`|Required (human Administrator; or Admin API with `--skip-agent-token`)|-|
+|`--agent-token-only` *(or `--set-secrets --agent-token-only`)*|Required (human Administrator, Security Lead or Workspace Administrator)|-|
 |`--link-teams-to-workspaces`|Required (human Administrator)|-|
 |Dry-run service account audit (`--dry-run` with `--provision-service-accounts` or `--rotate-expiring-days`)|Required (Administrator or Admin API)|-|
 |Everything else|-|-|
@@ -172,7 +173,7 @@ These are the mistakes that break scans or reach further than intended:
 3. **One team per org** for `--create-teams`, `--link-teams-to-workspaces` and `--provision-service-accounts`: they treat the value as a single team name, so don't use comma-separated teams with them.
 4. **Build gating:** the included `veracode.yml` breaks builds on SCA scan errors and IaC policy findings; edit it before `--import-repo` ([veracode.yml](#veracodeyml)).
 5. **Actions policies:** `--fix-actions-allowlist` never changes `local_only` or `actions_disabled`; fix those in `Settings > Actions > General`.
-6. **Agent token rotation:** re-running `--set-secrets` replaces `VERACODE_AGENT_TOKEN`. Pass `--skip-agent-token` to rotate only `VERACODE_API_ID`/`KEY`, or `--rotate-expiring-days 30` with `--provision-service-accounts` to leave healthy orgs alone.
+6. **Agent token rotation:** re-running `--set-secrets` replaces `VERACODE_AGENT_TOKEN`. Pass `--agent-token-only` to rotate only `VERACODE_AGENT_TOKEN` (leaving service accounts and `VERACODE_API_ID`/`KEY` untouched), `--skip-agent-token` to rotate only `VERACODE_API_ID`/`KEY`, or `--rotate-expiring-days 30` with `--provision-service-accounts` to leave healthy orgs alone.
 7. **Human Veracode Administrator:** SCA workspaces, agent tokens and team links need one. Identity-only runs (`--create-teams`, or `--set-secrets --provision-service-accounts --skip-agent-token`) also accept an API service account with Admin API.
 8. **Pilot one org first:** dry-run your full command on a one-org `pilot.txt`, read `planned_changes.diff`, then apply with the same flags.
 
@@ -201,14 +202,14 @@ Then it asks which orgs (an `orgs.txt`, typed names, or every org the login can 
 |Link each org's team to its SCA workspace|Yes|`--link-teams-to-workspaces`|
 |Push the latest `veracode.yml` (each org's runner and build settings are kept)|No|`--update-veracode-yml`|
 
-**Fix orgs** runs the same steps on every org; each changes only what's missing, so healthy orgs get no changes and the review lists only the orgs that need something. **Rotate** rotates each org's service account key if it is missing, expired or expires soon, and leaves the agent token and the IaC workflow alone (switch on "Also replace the SCA agent token" to rotate that too). **Pick the changes myself** shows the same checklist with nothing ticked, plus repairing the repo (`--fix-repos`) and, with a GitHub App, the bypass for Bulk's PR (`--add-app-bypass`).
+**Fix orgs** runs the same steps on every org; each changes only what's missing, so healthy orgs get no changes and the review lists only the orgs that need something. **Rotate** rotates each org's service account key if it is missing, expired or expires soon, and leaves the agent token and the IaC workflow alone (switch on "Replace each org's SCA agent token" to rotate that too, or switch off the service account item to rotate only the agent token). **Pick the changes myself** shows the same checklist with nothing ticked, plus repairing the repo (`--fix-repos`) and, with a GitHub App, the bypass for Bulk's PR (`--add-app-bypass`).
 
 Next come only the settings the ticked items need, each with a default you keep by pressing Enter:
 
 |Setting|Default|
 |---|---|
 |Team for each org|The org name (or a CSV `org,teams`; orgs not in it use their name). A team already in the org's workflows is kept and used instead.|
-|Org secrets|A service account per org (or one shared account from `VERACODE_SA_API_ID`/`KEY`)|
+|Org secrets|A service account per org (or one shared account from `VERACODE_SA_API_ID`/`KEY`, or only `VERACODE_AGENT_TOKEN`)|
 |Service account email|`VERACODE_SA_EMAIL_TEMPLATE`; asked for, and checked, when it isn't set|
 |Service account username|`VERACODE_SA_USERNAME_TEMPLATE`, else `sa-gh-{org}`|
 |Rotate existing keys that expire within|30 days (`all` rotates every key)|
@@ -256,16 +257,18 @@ All need `--apply`, except `--fix-repos` and the dry-run service account audit.
 |`--sa-roles ROLES`|Comma-separated Veracode Identity API `role_name` values for provisioned accounts (default `uploadapi,apisubmitanyscan,resultsapi`).|
 |`--rotate-expiring-days N`|With `--apply --provision-service-accounts`: rotate only missing, expired or expiring keys (`<= N` days left), skipping fresh orgs and existing agent tokens. With `--dry-run`: audit service accounts into `expiring_service_accounts.csv`.|
 |`--skip-agent-token`|With `--set-secrets`: write only `VERACODE_API_ID` and `VERACODE_API_KEY`, skipping the SCA workspace and `VERACODE_AGENT_TOKEN`.|
+|`--agent-token-only`|Rotate only `VERACODE_AGENT_TOKEN` using human `VERACODE_API_ID` and `VERACODE_API_KEY`, leaving service accounts, `VERACODE_API_ID` and `VERACODE_API_KEY` untouched (implies `--set-secrets`).|
 |`--link-teams-to-workspaces`|Add the resolved team to the org's SCA workspace.|
 |`--update-veracode-yml [FILE]`|Push `veracode.yml` to every org after backing up the current file as `default-veracode.yml`, keeping the org's own runner and build settings ([veracode.yml](#veracodeyml)). Omit `FILE` to fetch it from upstream at `--upstream-ref`.|
 |`--upstream-ref REF`|Upstream tag or branch for `--update-veracode-yml` without `FILE`. Default: the latest release tag; `main` is allowed.|
 |`--fix-repos`|Audit (`--dry-run`) or repair (`--apply`) repos imported earlier ([Fix Existing Repos](#fix-existing-repos)).|
 
 **Flag rules:**
-- Mutually exclusive: `--dry-run` / `--apply`; `--set-teams-auto` / `--set-teams-file` / `--set-teams-hybrid`; `--fix-repos` / `--import-repo`.
+- Mutually exclusive: `--dry-run` / `--apply`; `--set-teams-auto` / `--set-teams-file` / `--set-teams-hybrid`; `--fix-repos` / `--import-repo`; `--skip-agent-token` / `--agent-token-only`.
 - `--create-teams` is ignored without a `--set-teams-*` flag; `--link-teams-to-workspaces` is rejected at startup without one.
 - `--provision-service-accounts` needs `--set-secrets`, a `--set-teams-*` flag and an email template.
 - `--rotate-expiring-days` with `--apply` needs `--provision-service-accounts`.
+- `--agent-token-only` implies `--set-secrets` and cannot be combined with `--provision-service-accounts` or `--rotate-expiring-days`.
 
 ### Configuration Flags
 
@@ -298,7 +301,7 @@ Each org's steps run in this order, so what a later step needs already exists:
 |5|Check `veracode-workflow-app`; install or unsuspend it|`--install-app`|
 |6|Check the Actions policy; fix it|`--fix-actions-allowlist`|
 |7|Update `veracode.yml`|`--update-veracode-yml`|
-|8|SCA workspace, service account and new key, org secrets|`--set-secrets` (+ `--provision-service-accounts`, `--rotate-expiring-days`, `--skip-agent-token`)|
+|8|SCA workspace, service account and new key, org secrets|`--set-secrets` (+ `--provision-service-accounts`, `--rotate-expiring-days`, `--skip-agent-token`, `--agent-token-only`)|
 |9|Link the team to its SCA workspace|`--link-teams-to-workspaces`|
 
 ### Repo Import (`--import-repo`)
@@ -352,8 +355,15 @@ Sets `VERACODE_API_ID` and `VERACODE_API_KEY` (the shared `VERACODE_SA_API_*` ac
 
 1. fetches the org's Actions public key first, so a permission error never rotates live credentials;
 2. resolves or creates the SCA workspace and a new agent token (skipped with `--skip-agent-token`);
-3. with `--provision-service-accounts`, provisions or updates the service account, generates a new key and smoke-tests it;
+3. with `--provision-service-accounts`, provisions or updates the service account, generates a new key and smoke-tests it (skipped with `--agent-token-only`);
 4. encrypts and writes the secrets, readable by the `veracode` repo only by default (`--secret-visibility`).
+
+To rotate **only** `VERACODE_AGENT_TOKEN` across orgs with human Veracode user credentials (`VERACODE_API_ID` and `VERACODE_API_KEY`), without changing service accounts or `VERACODE_API_ID`/`VERACODE_API_KEY`:
+
+```bash
+python bulk_integrator.py --dry-run --orgs-file orgs.txt --agent-token-only --out agent-dry
+python bulk_integrator.py --apply --orgs-file orgs.txt --agent-token-only --out agent-apply
+```
 
 ### Per-Org Service Accounts (`--provision-service-accounts`)
 
@@ -614,7 +624,7 @@ For issues, include `out/audit_report_<timestamp>.json`, the platform (`GitHub.c
 |`GitHub App lacks '...'` / `Enterprise installation token lacks ...`|Grant the permission on the App and **approve the updated permissions** on the enterprise and org installations.|
 |`--install-app requires GitHub App auth` (or `--install-self ...`) / `--add-app-bypass ... needs GitHub App auth`|These need an [enterprise-owned GitHub App](docs/github-app-setup.md); a PAT can't install apps or be added to bypass lists.|
 |`--set-secrets requires pynacl`|`pip install pynacl`|
-|`--set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY`|Export the shared service account pair, or pass `--provision-service-accounts --sa-email-template "..."`.|
+|`--set-secrets requires VERACODE_SA_API_ID and VERACODE_SA_API_KEY`|Export the shared service account pair, pass `--provision-service-accounts --sa-email-template "..."`, or pass `--agent-token-only`.|
 |`--provision-service-accounts requires ...`|Pass `--set-secrets`, a `--set-teams-*` flag and `--sa-email-template`.|
 |`Failed to generate API credentials` / `Generated credentials failed smoke test`|Check that `VERACODE_API_ID`/`KEY` has the Administrator or Admin API role and the role names (`GET /api/authn/v2/roles`), and test on one pilot org first.|
 |`--link-teams-to-workspaces requires a teams mode`|Add a `--set-teams-*` flag.|

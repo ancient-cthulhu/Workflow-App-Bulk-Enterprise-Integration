@@ -118,6 +118,7 @@ class RunContext:
     do_provision_sa: bool = False
     do_audit_sa: bool = False
     do_skip_agent_token: bool = False
+    do_agent_token_only: bool = False
     rotate_expiring_days: int | None = None
     sa_email_template: str | None = None
     sa_username_template: str = _DEFAULT_SA_USERNAME_TEMPLATE
@@ -145,6 +146,10 @@ class RunContext:
 
     def __post_init__(self) -> None:
         if self.do_set_secrets:
+            if self.do_skip_agent_token and self.do_agent_token_only:
+                raise ValueError("do_skip_agent_token and do_agent_token_only are mutually exclusive")
+            if self.do_agent_token_only and self.do_provision_sa:
+                raise ValueError("do_agent_token_only cannot be combined with do_provision_sa")
             if not self.do_skip_agent_token and (not self.veracode_api_id or not self.veracode_api_key):
                 raise ValueError("do_set_secrets requires veracode_api_id and veracode_api_key")
             if self.do_provision_sa:
@@ -152,7 +157,7 @@ class RunContext:
                     raise ValueError("do_provision_sa requires identity_api_id and identity_api_key")
                 if not self.sa_email_template:
                     raise ValueError("do_provision_sa requires sa_email_template")
-            elif not self.veracode_sa_api_id or not self.veracode_sa_api_key:
+            elif not self.do_agent_token_only and (not self.veracode_sa_api_id or not self.veracode_sa_api_key):
                 raise ValueError("do_set_secrets requires veracode_sa_api_id and veracode_sa_api_key")
         if self.do_create_teams:
             if not self.identity_api_id or not self.identity_api_key:
@@ -1018,13 +1023,16 @@ def process_org(
                                     days_str,
                                 ])
                 if "set_secrets" in ctx.dry_flags:
-                    names = ["VERACODE_API_ID", "VERACODE_API_KEY"]
-                    if "skip_agent_token" not in ctx.dry_flags:
-                        names.append("VERACODE_AGENT_TOKEN")
-                    sa_now = entry.get("veracode_service_account") or {}
-                    if ("provision_service_accounts" in ctx.dry_flags and ctx.rotate_expiring_days is not None
-                            and sa_now.get("status") == "ok" and all(results.get(n) == "exists" for n in names[:2])):
-                        names = [n for n in names[2:] if results.get(n) != "exists"]
+                    if "agent_token_only" in ctx.dry_flags:
+                        names = ["VERACODE_AGENT_TOKEN"]
+                    else:
+                        names = ["VERACODE_API_ID", "VERACODE_API_KEY"]
+                        if "skip_agent_token" not in ctx.dry_flags:
+                            names.append("VERACODE_AGENT_TOKEN")
+                        sa_now = entry.get("veracode_service_account") or {}
+                        if ("provision_service_accounts" in ctx.dry_flags and ctx.rotate_expiring_days is not None
+                                and sa_now.get("status") == "ok" and all(results.get(n) == "exists" for n in names[:2])):
+                            names = [n for n in names[2:] if results.get(n) != "exists"]
                     entry["secrets"]["would"] = f"set {', '.join(names)}" if names else ""
 
             elif ctx.do_set_secrets:
@@ -1037,8 +1045,8 @@ def process_org(
                     with ctx.stats_lock:
                         ctx.stats.secrets_fail += 1
                 else:
-                    sa_api_id = ctx.veracode_sa_api_id
-                    sa_api_key = ctx.veracode_sa_api_key
+                    sa_api_id = None if ctx.do_agent_token_only else ctx.veracode_sa_api_id
+                    sa_api_key = None if ctx.do_agent_token_only else ctx.veracode_sa_api_key
                     sa_ready = True
 
                     if ctx.do_provision_sa:

@@ -126,6 +126,7 @@ python bulk_integrator.py --apply $FLAGS --out onboard-apply
 |`--sa-username-template sa-gh-{org}`|Names each org's service account; later runs and rotation find it by this name|With another name later, Bulk stops for orgs whose account has the old name|
 |`--rotate-expiring-days 30`|Rotates only missing, expired, or expiring (`<= 30d`) keys; skips fresh orgs|Re-runs rotate fresh credentials unnecessarily|
 |`--skip-agent-token`|Writes only `VERACODE_API_ID` / `VERACODE_API_KEY`|Re-running `--set-secrets` also rotates `VERACODE_AGENT_TOKEN`|
+|`--agent-token-only`|Writes only `VERACODE_AGENT_TOKEN` using human `VERACODE_API_ID`/`KEY`|Re-running `--set-secrets` also overwrites `VERACODE_API_ID` / `VERACODE_API_KEY`|
 |`--link-teams-to-workspaces`|Links each org's team to its SCA workspace|Team cannot see agent-based SCA results|
 
 -----
@@ -162,6 +163,7 @@ Every operation is safe to re-run. Keep the same `--orgs-file` and teams flag yo
 |Rotate expiring per-org SA keys|`python bulk_integrator.py` → **3) Rotate**, or the commands under *Rotate keys later* in [Per-Org Service Accounts](../../README.md#per-org-service-accounts---provision-service-accounts)|
 |Fix whatever is missing (repo, app, allowlist, teams, secrets)|`python bulk_integrator.py` → **2) Fix orgs**, or run the Step 2 commands again: each step changes only what's missing|
 |Rotate shared SA credentials|Export new `VERACODE_SA_API_ID`/`KEY`, then `--apply --orgs-file orgs.txt --set-secrets --skip-agent-token`|
+|Rotate only SCA agent tokens (leave service accounts and API keys untouched)|`--dry-run --orgs-file orgs.txt --agent-token-only`, then `--apply --orgs-file orgs.txt --agent-token-only`|
 |Onboard additional orgs|List them in `orgs.txt` and run the Step 2 commands with `--new-orgs-only` added: listed orgs that already have the `veracode` repo are skipped and left as they are|
 
 If something fails, keep `out/audit_report_<timestamp>.json` and the exact command you ran.

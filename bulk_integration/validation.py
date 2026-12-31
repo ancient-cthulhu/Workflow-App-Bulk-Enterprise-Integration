@@ -178,6 +178,7 @@ def validate_credentials(
     required_scopes: dict[str, str] | None = None,
     app: GitHubAppAuth | None = None,
     required_app_permissions: dict[str, tuple[str, str]] | None = None,
+    agent_token_only: bool = False,
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
     print("\n[VALIDATION] Checking credentials...")
@@ -188,11 +189,12 @@ def validate_credentials(
         _validate_github_token(api_base, token, required_scopes, errors)
 
     if veracode_api_id and veracode_api_key and check_veracode:
+        skip_hint = "" if agent_token_only else "; or pass --skip-agent-token"
         _probe_veracode("Veracode credentials (SCA workspaces)", "/srcclr/v3/workspaces",
                         veracode_api_id, veracode_api_key, errors, params={"size": 1, "page": 0},
                         forbidden_msg="VERACODE_API_ID/KEY cannot list SCA workspaces (HTTP 403): agent tokens "
-                                      "need a human user with Security Lead or Workspace Administrator (SCA "
-                                      "APIs don't accept API service accounts); or pass --skip-agent-token")
+                                      "need a human user with Administrator, Security Lead or Workspace "
+                                      f"Administrator (SCA APIs don't accept API service accounts){skip_hint}")
     separate = bool(identity_api_id and identity_api_key)
     iid, ikey = (identity_api_id, identity_api_key) if separate else (veracode_api_id, veracode_api_key)
     ilabel = "Veracode admin credentials (VERACODE_ADMIN_API_*)" if separate else "Veracode credentials"
